@@ -1,7 +1,7 @@
 """SCA: Trivy."""
 import json, os, re
-from common import NOW, OUT, TMP, checkout_now, gap, merge, past_files, place, run, save, scope, some
-from trivy import kev_hits, load_kev, trivy
+from common import NOW, OUT, TMP, checkout_now, gap, merge, past_files, place, save, scope, some
+from trivy import kev_hits, load_kev, trivy, trivy_run
 
 LOCK = re.compile(r"(^|/)(package-lock\.json|yarn\.lock|pnpm-lock\.yaml|bun\.lock|requirements\.txt|Pipfile\.lock|poetry\.lock|uv\.lock|Gemfile\.lock|composer\.lock|"
                   r"Cargo\.lock|go\.mod|pom\.xml|[^/]*gradle\.lockfile|build\.sbt\.lock|packages\.lock\.json|packages\.config|[^/]+\.deps\.json|[^/]*Packages\.props|"
@@ -38,7 +38,7 @@ def scan():
     findings = merge(found + licenses, lambda f: (f["control"], f["file"], f["key"]))
     for f in findings:
         del f["key"]
-    run("trivy", "fs", "--quiet", "--timeout", "5h", "--format", "cyclonedx", "--output", f"{OUT}/sbom.cdx.json", "now", cwd=f"{TMP}/tree")
+    trivy_run("fs", "--format", "cyclonedx", "--output", f"{OUT}/sbom.cdx.json", "now")
     with open(f"{OUT}/sbom.cdx.json") as fh:
         parts = [c for c in json.load(fh).get("components") or [] if c.get("type") == "library"]
     gaps, names = [], set(now)
