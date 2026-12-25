@@ -1,7 +1,7 @@
 # Security baseline scan: all code and all history of the main branch (the default branch of the repository that calls it).
 #   secrets: Gitleaks, TruffleHog   sast: Semgrep   sca, container, iac: Trivy
 # Starts by hand only. Findings do not fail the run (existing findings go to a fix plan); a scan that breaks does.
-# The scripts and rules are in scan/. Each job gets them from this repository, at the same commit as this file.
+# Each gate has a folder next to this file with its script and rules; common/ holds the shared parts. Each job gets them from this repository, at the same commit as this file.
 # Other repositories call this file: see README.md.
 name: Security baseline scan
 run-name: "Security baseline scan: ${{ inputs.gates }}"
@@ -50,7 +50,7 @@ jobs:
         id: plan
         env:
           GATES: ${{ inputs.gates }}
-        run: python3 scanner/scan/run.py plan
+        run: python3 scanner/.github/workflows/common/run.py plan
 
   scan:
     name: "${{ matrix.title }}"
@@ -74,7 +74,7 @@ jobs:
           TOKEN: ${{ github.token }}
           BRANCH: ${{ github.event.repository.default_branch }}
           REPO_URL: ${{ github.server_url }}/${{ github.repository }}
-        run: python3 scanner/scan/run.py fetch
+        run: python3 scanner/.github/workflows/common/run.py fetch
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         if: matrix.gate == 'sast'
         with:
@@ -90,7 +90,7 @@ jobs:
       - name: "Scan all code and history"
         env:
           SCAN: ${{ matrix.gate }}
-        run: python3 scanner/scan/run.py "$SCAN"
+        run: python3 scanner/.github/workflows/common/run.py "$SCAN"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: baseline-${{ matrix.gate }}
@@ -119,4 +119,4 @@ jobs:
       - name: "Write the run summary"
         env:
           PICKED: ${{ needs.plan.outputs.gates }}
-        run: python3 scanner/scan/run.py report
+        run: python3 scanner/.github/workflows/common/run.py report
