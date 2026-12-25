@@ -1,0 +1,46 @@
+# security-workflow
+
+One reusable GitHub workflow that scans all code and all git history of the repository that calls it.
+It starts by hand only.
+
+| Gate | Tools |
+|---|---|
+| 301 secrets | Gitleaks, TruffleHog |
+| 303 sast | Semgrep |
+| 221 sca | Trivy, CISA KEV list |
+| 211 container | Trivy |
+| 205 iac | Trivy |
+
+## Use it in another repository
+
+Add this file as `.github/workflows/security-baseline.yaml` on the default branch:
+
+```yaml
+name: Security baseline scan
+run-name: "Security baseline scan: ${{ inputs.gates }}"
+on:
+  workflow_dispatch:
+    inputs:
+      gates:
+        description: "all, or one or more of: 301 secrets, 303 sast, 221 sca, 211 container, 205 iac (example: 301,221)"
+        type: string
+        default: all
+permissions:
+  contents: read
+jobs:
+  baseline:
+    uses: meravious/security-workflow/.github/workflows/security-baseline-scan.yaml@COMMIT_SHA
+    with:
+      gates: ${{ inputs.gates }}
+```
+
+Replace `COMMIT_SHA` with the full SHA of a commit in this repository.
+GitHub shows the "Run workflow" button once the file is on the default branch.
+
+## Results
+
+- The run summary lists what each gate found, and what its tools could not read.
+- The `security-baseline-report` artifact holds `report.md` and `baseline.csv`.
+- "In code now" means the finding is in the commit the run started on. "History only" means it is in an older commit, another branch, a tag or a pull request.
+- Findings do not fail the run. A scan that breaks does.
+- Secret values are not written to the log, the summary or the artifacts.
