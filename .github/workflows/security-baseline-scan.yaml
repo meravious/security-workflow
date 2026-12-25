@@ -28,7 +28,7 @@ env:
   TRUFFLEHOG_IMAGE: ghcr.io/trufflesecurity/trufflehog@sha256:52e67fef4d054ecff5c2ce4b4ae376626d1ef54aa0898b53cac19c25e92e14db # 3.97.9
   SEMGREP_VERSION: 1.190.0
   SEMGREP_PACKS: default owasp-top-ten cwe-top-25 security-audit command-injection sql-injection xss findsecbugs security-code-scan expressjs
-  TRIVY_VERSION: v0.77.0
+  TRIVY_IMAGE: ghcr.io/aquasecurity/trivy@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36 # v0.77.0
 
 jobs:
   plan:
@@ -82,11 +82,6 @@ jobs:
       - name: "Install Semgrep"
         if: matrix.gate == 'sast'
         run: pip install --quiet "semgrep==$SEMGREP_VERSION" pyyaml
-      - uses: aquasecurity/setup-trivy@81e514348e19b6112ce2a7e3ecbafe19c1e1f567 # v0.3.1
-        if: matrix.gate == 'sca' || matrix.gate == 'container' || matrix.gate == 'iac'
-        with:
-          version: ${{ env.TRIVY_VERSION }}
-          cache: true
       - name: "Scan all code and history"
         env:
           SCAN: ${{ matrix.gate }}
