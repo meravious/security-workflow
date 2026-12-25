@@ -1,5 +1,5 @@
-"""Shared by all parts: paths, the gate list, git reading, placing and saving findings."""
-import glob, json, os, re, shutil, subprocess, urllib.parse
+"""Shared by all parts: paths, the gate list, git reading, placing findings."""
+import glob, json, os, re, shutil, subprocess
 
 E = os.environ.get
 TMP = E("RUNNER_TEMP", "/tmp") + "/baseline"
@@ -162,30 +162,6 @@ def merge(findings, key):   # one entry per problem: current code wins, the olde
         rules = sorted(set(old["rule"].split(", ")) | set(f["rule"].split(", ")))
         out[k] = dict(keep, commit=first["commit"], date=first["date"], versions=old["versions"] + 1, rule=", ".join(rules))
     return list(out.values())
-
-
-def link(gate, f, commit):
-    sha, line = commit if f["where"] == "now" else f["commit"], f.get("line")
-    path = urllib.parse.quote(f["file"].encode("utf-8", "surrogateescape"))
-    return f"{E('GITHUB_SERVER_URL')}/{E('GITHUB_REPOSITORY')}/blob/{sha}/{path}" + (f"#L{line}" if line and gate != "secrets" else "")
-
-
-def save(gate, findings, gaps, scope):
-    os.makedirs(OUT, exist_ok=True)
-    findings.sort(key=lambda f: (f["where"] != "now", f["control"], not f.get("live"), f["file"], f.get("line", 0)))
-    title, names = GATES[gate]
-    commit = scope.pop("commit")
-    if not_fetched := scope.pop("not_fetched"):
-        gaps = gaps + [gap(list(names), f"Not fetched, so not scanned: {not_fetched}")]
-    for f in findings:
-        f.update(control_name=names[f["control"]], link=link(gate, f, commit))
-    count = lambda c, now: sum(f["control"] == c and (f["where"] == "now") == now for f in findings)
-    controls = [{"id": c, "name": name, "in_code_now": count(c, True), "history_only": count(c, False)} for c, name in names.items()]
-    with open(f"{OUT}/{gate}.json", "w") as fh:   # the report of this gate
-        json.dump({"gate": gate, "title": title, "repository": E("GITHUB_REPOSITORY"), "commit": commit, "scope": scope,
-                   "controls": controls, "gaps": gaps, "findings": findings}, fh, indent=1)
-    n = sum(f["where"] == "now" for f in findings)
-    print(f"{title}: {n} in current code, {len(findings) - n} in history only, {len(gaps)} gap(s)")
 
 
 def gap(controls, message):

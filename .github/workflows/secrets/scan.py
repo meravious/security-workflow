@@ -1,6 +1,7 @@
 """Secrets: Gitleaks and TruffleHog."""
 import hashlib, json, os, re, shutil
-from common import E, RAW, REPO, Blobs, git, head_files, run, save, scope, some, text
+from common import E, RAW, REPO, Blobs, git, head_files, run, scope, some, text
+from sarif import link, location, save, tool_report
 
 HERE = os.path.dirname(os.path.abspath(__file__))   # the rules are next to this file
 
@@ -22,7 +23,7 @@ def scan():
     hits = []
     with open(f"{RAW}/gitleaks.json") as fh:
         for r in json.load(fh) or []:
-            hits.append(dict(tool="Gitleaks", rule=r["RuleID"], control=rules[r["RuleID"]], file=r["File"], line=r["StartLine"],
+            hits.append(dict(tool="Gitleaks", rule=r["RuleID"], control=rules[r["RuleID"]], file=r["File"], line=r["StartLine"], end=r["EndLine"], about=r["Description"],
                              commit=r["Commit"], date=r["Date"][:10], live=False, value=r["Secret"]))
     with open(f"{RAW}/trufflehog.json") as fh:
         for r in (json.loads(row) for row in fh if row.startswith("{")):
@@ -30,8 +31,11 @@ def scan():
                 continue
             g, name = r["SourceMetadata"]["Data"]["Git"], r["DetectorName"]
             control = next(c for p, c in detectors if name.lower().startswith(p))
-            hits.append(dict(tool="TruffleHog", rule=name, control=control, file=g["file"], line=g.get("line", 0),
+            hits.append(dict(tool="TruffleHog", rule=name, control=control, file=g["file"], line=g.get("line", 0), end=0, about=r.get("DetectorDescription") or name,
                              commit=g["commit"], date=g["timestamp"][:10], live=r.get("Verified", False), value=r["Raw"]))
+    for tool in ("Gitleaks", "TruffleHog"):   # neither gets its own SARIF: the values must stay out
+        tool_report(tool, [{"ruleId": h["rule"], "level": "error", "message": {"text": f"{h['about']} (value left out)"}, "locations": location(h["file"], h["line"], h["end"]),
+                            "hostedViewerUri": link(h["commit"], h["file"], h["line"]), "properties": {k: h[k] for k in ("commit", "date", "live")}} for h in hits if h["tool"] == tool])
     # one finding per secret value; the value itself never leaves this function
     def norm(v):
         return re.sub(r"\s|\\[nr]", "", v)

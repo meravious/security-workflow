@@ -48,6 +48,7 @@ def trivy(kind, target, name, *extra):
         with open(log, errors="replace") as fh:
             messages = fh.read()
         print(messages, end="")
+    trivy_run("convert", "--format", "sarif", "--output", f"{RAW}/{name}.sarif", f"{RAW}/{name}.json")
     with open(f"{RAW}/{name}.json") as fh:
         report = json.load(fh)
     # Trivy names each file it read as a target. A Terraform file, module or chart that it cannot read is only in its messages.

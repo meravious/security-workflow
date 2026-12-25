@@ -1,6 +1,7 @@
 """SAST: Semgrep."""
 import collections, json, os, re, urllib.request
-from common import E, NOW, RAW, TMP, checkout_now, gap, left_out, merge, past_files, past_paths, place, run, save, scope, some
+from common import E, NOW, RAW, TMP, checkout_now, gap, left_out, merge, past_files, past_paths, place, run, scope, some
+from sarif import save
 
 HERE = os.path.dirname(os.path.abspath(__file__))   # the rules are next to this file
 LANG = {"python": "py", "javascript": "js jsx mjs cjs", "typescript": "ts tsx mts cts", "java": "java", "kotlin": "kt kts", "scala": "scala", "csharp": "cs",
@@ -50,7 +51,11 @@ def scan():
     with open(f"{TMP}/tree/.semgrepignore", "w") as fh:   # Semgrep skips tests, build and vendor folders without this file
         fh.write("node_modules/\n*.min.js\n")
     run("semgrep", "scan", "--metrics=off", "--disable-version-check", "--no-git-ignore", "--disable-nosem", "--quiet", "--json",
-        "--output", f"{RAW}/semgrep.json", "--config", f"{RAW}/rules.yaml", "--exclude", ".github", ".", cwd=f"{TMP}/tree")
+        "--output", f"{RAW}/semgrep.json", f"--sarif-output={RAW}/semgrep.sarif", "--config", f"{RAW}/rules.yaml", "--exclude", ".github", ".", cwd=f"{TMP}/tree")
+    with open(f"{RAW}/semgrep.sarif") as fh:
+        sarif = fh.read()
+    with open(f"{RAW}/semgrep.sarif", "w") as fh:   # Semgrep puts the folder of the rules file in front of each rule name
+        fh.write(sarif.replace(RAW.strip("/").replace("/", ".") + ".", ""))
     with open(f"{RAW}/semgrep.json") as fh:
         data = json.load(fh)
     found, marked = [], 0
@@ -102,4 +107,4 @@ def scan():
         gaps.append(gap([], f"Semgrep {kind} in {'older versions of ' if where == 'history' else ''}{len(paths)} file(s): {some(paths)}"))
     if marked:
         gaps.append(gap([], f"{marked} finding(s) in current code carry a nosemgrep mark and are not listed"))
-    save("sast", current + older, gaps, dict(scope(), languages=dict(files)))
+    save("sast", current + older, gaps, dict(scope(), languages=dict(files)), lambda t: place(t, info, index, now))

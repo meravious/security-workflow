@@ -1,19 +1,19 @@
-"""Write the summary page of the run from the JSON reports of the gates."""
+"""Write the summary page of the run from our SARIF reports of the gates."""
 import glob, json, os
 from common import E, GATES, clean
+from sarif import load
 
 
 def report():
     picked = json.loads(E("PICKED"))
     data, broken = {}, []
     for g in picked:
-        files = glob.glob(f"{E('RESULTS', 'results')}/**/{g}.json", recursive=True)
+        files = glob.glob(f"{E('RESULTS', 'results')}/**/{g}.sarif.json", recursive=True)
         if files:
-            with open(files[0]) as fh:
-                data[g] = json.load(fh)
+            data[g] = load(files[0])
         else:
             broken.append(g)
-    lines = [f"# Security baseline scan: {clean(E('GITHUB_REPOSITORY'))}", "", "Full report: one JSON file per gate, in the artifacts `baseline-<gate>`.", ""]
+    lines = [f"# Security baseline scan: {clean(E('GITHUB_REPOSITORY'))}", "", "Full report, in the artifact `baseline-<gate>`: `<gate>.sarif.json` (this list) and `<gate>.raw.sarif.json` (all that the tools reported).", ""]
     if data:
         d = next(iter(data.values()))
         lines += [f"Scanned: branch `{clean(d['scope']['branch'])}`, {d['scope']['commits']} commits. No other branch, tag or pull request. "
@@ -48,10 +48,10 @@ def report():
                 spot = clean(f["file"]) + (f":{f['line']}" if f.get("line") else "")
                 lines.append(f"| {f['control']} | [{spot}]({f['link']}) | {clean(f['rule'])} | {clean(f['detail'])} | {f['commit'][:7]} {f['date']} |")
             if len(mine) > 100:
-                lines.append(f"\n{len(mine) - 100} more in `{g}.json`.")
+                lines.append(f"\n{len(mine) - 100} more in `{g}.sarif.json`.")
     body = "\n".join(lines) + "\n"
     with open(E("GITHUB_STEP_SUMMARY", os.devnull), "a") as fh:   # GitHub drops a summary over 1 MiB
-        fh.write(body if len(body.encode()) < 1_000_000 else body.encode()[:900_000].decode("utf-8", "ignore").rsplit("\n", 1)[0] + "\n\nCut here. The full list is in the JSON files.\n")
+        fh.write(body if len(body.encode()) < 1_000_000 else body.encode()[:900_000].decode("utf-8", "ignore").rsplit("\n", 1)[0] + "\n\nCut here. The full list is in the SARIF files.\n")
     print(body)
     for g, t in gaps:
         print(f"::warning title={GATES[g][0]} not covered::{t}")

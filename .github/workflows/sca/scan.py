@@ -1,6 +1,7 @@
 """SCA: Trivy."""
 import json, os, re
-from common import OUT, TMP, Blobs, checkout_now, history, left_out, merge, past_files, past_paths, place, save, scope
+from common import OUT, TMP, Blobs, checkout_now, history, left_out, merge, past_files, past_paths, place, scope
+from sarif import save
 from trivy import kev_hits, load_kev, trivy, trivy_run
 
 LOCK = re.compile(r"(^|/)(package-lock\.json|yarn\.lock|pnpm-lock\.yaml|bun\.lock|requirements[^/]*\.txt|requirements/[^/]+\.txt|Pipfile\.lock|poetry\.lock|uv\.lock|Gemfile\.lock|composer\.lock|"
@@ -81,4 +82,4 @@ def scan():
     gaps += left_out(["C-01", "C-02"], "Packages without an exact version (==) are skipped", loose)
     gaps += left_out(["C-01", "C-02"], "Trivy found no package (broken, empty or not supported)", [p for p in given if p not in read and p not in loose])
     gaps += left_out(["C-01", "C-02"], "Libraries committed as binaries are not checked", binaries)
-    save("sca", findings, gaps, dict(scope(), sbom=len(parts)))
+    save("sca", findings, gaps, dict(scope(), sbom=len(parts)), lambda t: place(t, info, index, now))

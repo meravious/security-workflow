@@ -45,7 +45,10 @@ Type `all` (the default), or one or more gate names separated by commas, for exa
 ## Results
 
 - The run page shows a summary: what each gate found, and what its tools could not read.
-- The report is one JSON file per gate: `<gate>.json` in the artifact `baseline-<gate>`, for example `secrets.json` in `baseline-secrets`. The `sca` gate also has the SBOM (`sbom.cdx.json`).
+- The artifact `baseline-<gate>` has two JSON files, both in SARIF 2.1.0:
+  - `<gate>.sarif.json`: our report. Only the controls of the gate, one result per problem, and what was not covered.
+  - `<gate>.raw.sarif.json`: every result of each tool, before our filter. One run per tool or scan target. Semgrep and Gitleaks only run the rules of this workflow, so their raw results are limited to those. Code snippets are left out.
+- The `sca` gate also has the SBOM (`sbom.cdx.json`, CycloneDX).
 - "In code now" means the finding is in the newest commit of the main branch. "History only" means it is only in an older version.
 - Findings do not fail the run. A scan that breaks does.
 - Secret values are not written to the log, the summary or the artifacts.
@@ -63,6 +66,6 @@ All in `.github/workflows/`:
 | `sca/` | `scan.py`. Trivy brings its own data, so there is no rule file |
 | `container/` | `scan.py`. No rule file, same reason |
 | `iac/` | `scan.py`, `gate_iam_admin.rego` |
-| `common/` | What the gates share: start (`run.py`), check of the input (`plan.py`), getting the main branch (`fetch.py`), Trivy and the CISA KEV list (`trivy.py`), summary page (`report.py`), helpers (`common.py`) |
+| `common/` | What the gates share: start (`run.py`), check of the input (`plan.py`), getting the main branch (`fetch.py`), Trivy and the CISA KEV list (`trivy.py`), the two SARIF reports (`sarif.py`), summary page (`report.py`), helpers (`common.py`) |
 
 Each job gets these files from this repository, at the commit the caller pinned. This repository must stay public: a job cannot read them from a private one.

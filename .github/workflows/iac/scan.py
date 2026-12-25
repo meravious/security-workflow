@@ -1,6 +1,7 @@
 """IaC Security: Trivy."""
 import os, re, shutil
-from common import NOW, PAST, RAW, TMP, Blobs, checkout_now, gap, git, history, left_out, merge, past_files, past_paths, place, put, repo_path, save, scope, some, text
+from common import NOW, PAST, RAW, TMP, Blobs, checkout_now, gap, git, history, left_out, merge, past_files, past_paths, place, put, repo_path, scope, some, text
+from sarif import save
 from trivy import trivy
 
 HERE = os.path.dirname(os.path.abspath(__file__))   # the rules are next to this file
@@ -73,4 +74,4 @@ def scan():
     bicep = {p for p, _ in everything if p.endswith(".bicep")}
     if bicep:
         gaps.append(gap(list(IDS), f"Bicep is not scanned: {some(bicep)}"))
-    save("iac", findings, gaps, dict(scope(), other_trivy_findings=other))
+    save("iac", findings, gaps, dict(scope(), other_trivy_findings=other), lambda t: place(t, info, index, now))

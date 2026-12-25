@@ -1,6 +1,7 @@
 """Container Scanning: Trivy."""
 import collections, os, re, subprocess
-from common import NOW, TMP, checkout_now, clean, gap, left_out, merge, past_files, past_paths, place, save, scope, some
+from common import NOW, TMP, checkout_now, clean, gap, left_out, merge, past_files, past_paths, place, scope, some
+from sarif import save
 from trivy import kev_hits, load_kev, trivy
 
 DOCKERFILE = re.compile(r"(^|/)(Dockerfile[^/]*|[^/]+\.dockerfile|Containerfile)(?<!\.dockerignore)$", re.I)
@@ -24,7 +25,7 @@ def base_images(body):
 def scan():
     checkout_now()
     info, index, now = past_files(DOCKERFILE.search)
-    kev, found, gaps, users, built = load_kev(), [], [], collections.defaultdict(list), 0
+    kev, found, gaps, users, built, about = load_kev(), [], [], collections.defaultdict(list), 0, {}
     config = trivy("config", ".", "trivy-config", "--misconfig-scanners", "dockerfile")
     for r in config.get("Results") or []:
         for m in r.get("Misconfigurations") or []:
@@ -36,6 +37,7 @@ def scan():
     gaps += left_out(["C-02"], "Trivy could not read the Dockerfile", [p for p in given if p not in config["read"]])
 
     def scan_image(image, at, name, *extra):
+        about[name] = f"{at['file']} ({'built image' if name.startswith('built') else image})"
         report = trivy("image", image, name, "--scanners", "vuln", *extra)
         for _, v, cve, f in kev_hits(report, kev):
             where = v.get("PkgPath") or ""
@@ -90,4 +92,4 @@ def scan():
     findings = merge(found, lambda f: (f["control"], f["file"], f["key"]))
     for f in findings:
         del f["key"]
-    save("container", findings, gaps, dict(scope(), images_built=built, base_images=pulled))
+    save("container", findings, gaps, dict(scope(), images_built=built, base_images=pulled), lambda t: place(t, info, index, now), about)
