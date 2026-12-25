@@ -52,16 +52,16 @@ Type `all` (the default), or one or more gate names separated by commas, for exa
 
 ## Files
 
-| File | What it does |
+All in `.github/workflows/`:
+
+| Path | What it holds |
 |---|---|
-| `.github/workflows/security-baseline-scan.yaml` | The jobs, the tool versions and the pinned actions |
-| `scan/run.py` | Starts one part |
-| `scan/plan.py` | Checks the start and the gate names |
-| `scan/fetch.py` | Gets the main branch with its history |
-| `scan/gates/` | One script per gate |
-| `scan/trivy.py` | Trivy and the CISA KEV list, for the three Trivy gates |
-| `scan/common.py` | Shared functions |
-| `scan/report.py` | The summary page |
-| `scan/rules/` | Gitleaks, Semgrep and Trivy rules |
+| `security-baseline-scan.yaml` | The jobs, the tool versions and the pinned actions |
+| `secrets/` | `scan.py`, `gitleaks.toml` |
+| `sast/` | `scan.py`, `semgrep-rules.yml` |
+| `sca/` | `scan.py`. Trivy brings its own data, so there is no rule file |
+| `container/` | `scan.py`. No rule file, same reason |
+| `iac/` | `scan.py`, `gate_iam_admin.rego` |
+| `common/` | What the gates share: start (`run.py`), check of the input (`plan.py`), getting the main branch (`fetch.py`), Trivy and the CISA KEV list (`trivy.py`), summary page (`report.py`), helpers (`common.py`) |
 
 Each job gets these files from this repository, at the commit the caller pinned. This repository must stay public: a job cannot read them from a private one.
