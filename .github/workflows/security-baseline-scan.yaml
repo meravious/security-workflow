@@ -1,5 +1,5 @@
 # Security baseline scan: the tools of the five gate pages, on all code and all history.
-#   #301 Secrets: Gitleaks, TruffleHog   #303 SAST: Semgrep   #221 SCA, #211 Container Scanning, #205 IaC Security: Trivy
+#   secrets: Gitleaks, TruffleHog   sast: Semgrep   sca, container, iac: Trivy
 # Starts by hand only. Findings do not fail the run (existing findings go to a fix plan); a scan that breaks does.
 # Other repositories call this file with security-baseline-caller.yaml. It needs no other file, so a copy works too.
 # Built by scripts/build.py from toolbox/src. Do not edit the env block by hand.
@@ -10,13 +10,13 @@ on:
   workflow_dispatch:
     inputs:
       gates:
-        description: "all, or one or more of: 301 secrets, 303 sast, 221 sca, 211 container, 205 iac (example: 301,221)"
+        description: "all, or one or more of: secrets, sast, sca, container, iac (example: secrets,sca)"
         type: string
         default: all
   workflow_call:
     inputs:
       gates:
-        description: "all, or one or more of: 301, 303, 221, 211, 205 (example: 301,221)"
+        description: "all, or one or more of: secrets, sast, sca, container, iac (example: secrets,sca)"
         type: string
         default: all
 
@@ -30,7 +30,7 @@ env:
   SEMGREP_PACKS: default owasp-top-ten cwe-top-25 security-audit command-injection sql-injection xss findsecbugs security-code-scan expressjs
   TRIVY_VERSION: v0.77.0
   BASELINE_PY: |
-    """Security baseline scan: run the gate tools (#301 #303 #221 #211 #205) on all code and all history.
+    """Security baseline scan: run the gate tools (secrets, sast, sca, container, iac) on all code and all history.
     Embedded in security-baseline-scan.yaml by scripts/build.py. Edit it here, then run build.py.
     usage: baseline.py plan | fetch | secrets | sast | sca | container | iac | report"""
     import collections, datetime, glob, hashlib, json, os, re, shutil, subprocess, sys, urllib.parse, urllib.request
@@ -39,12 +39,12 @@ env:
     TMP = E("RUNNER_TEMP", "/tmp") + "/baseline"
     REPO, NOW, PAST, RAW, OUT = f"{TMP}/repo.git", f"{TMP}/tree/now", f"{TMP}/tree/past", f"{TMP}/raw", f"{TMP}/out"
     GATES = {
-        "301": ("Secrets", ["secrets", "secret"], {"C-01": "Cloud credential (AWS, Azure)", "C-02": "GitHub PAT or npm token", "C-03": "Private key"}),
-        "303": ("SAST", ["sast"], {"C-01": "OS command injection (CWE-78)", "C-02": "Path traversal (CWE-22)",
+        "secrets": ("Secrets", {"C-01": "Cloud credential (AWS, Azure)", "C-02": "GitHub PAT or npm token", "C-03": "Private key"}),
+        "sast": ("SAST", {"C-01": "OS command injection (CWE-78)", "C-02": "Path traversal (CWE-22)",
                                    "C-03": "SQL injection (CWE-89)", "C-04": "Cross-site scripting (CWE-79)"}),
-        "221": ("SCA", ["sca"], {"C-01": "Dependency has a CVE in CISA KEV", "C-02": "Restrictive license", "C-03": "SBOM"}),
-        "211": ("Container Scanning", ["container", "containers"], {"C-01": "Image has a CVE in CISA KEV", "C-02": "Image runs as root"}),
-        "205": ("IaC Security", ["iac"], {"I-01": 'IAM policy grants "*" on "*"', "I-02": "SSH or RDP open to the internet",
+        "sca": ("SCA", {"C-01": "Dependency has a CVE in CISA KEV", "C-02": "Restrictive license", "C-03": "SBOM"}),
+        "container": ("Container Scanning", {"C-01": "Image has a CVE in CISA KEV", "C-02": "Image runs as root"}),
+        "iac": ("IaC Security", {"I-01": 'IAM policy grants "*" on "*"', "I-02": "SSH or RDP open to the internet",
                                           "I-03": "Pod breaks Pod Security Standards Baseline", "I-04": "cluster-admin binding or wildcard RBAC"}),
     }
     KEV_URLS = ["https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json",
@@ -190,13 +190,13 @@ env:
     def link(gate, f):
         sha, line = E("GITHUB_SHA") if f["where"] == "now" else f["commit"], f.get("line")
         path = urllib.parse.quote(f["file"].encode("utf-8", "surrogateescape"))
-        return f"{E('GITHUB_SERVER_URL')}/{E('GITHUB_REPOSITORY')}/blob/{sha}/{path}" + (f"#L{line}" if line and gate != "301" else "")
+        return f"{E('GITHUB_SERVER_URL')}/{E('GITHUB_REPOSITORY')}/blob/{sha}/{path}" + (f"#L{line}" if line and gate != "secrets" else "")
 
 
     def save(gate, findings, gaps, scope):
         os.makedirs(OUT, exist_ok=True)
         findings.sort(key=lambda f: (f["where"] != "now", f["control"], not f.get("live"), f["file"], f.get("line", 0)))
-        title, _, names = GATES[gate]
+        title, names = GATES[gate]
         for f in findings:
             f.update(control_name=names[f["control"]], link=link(gate, f))
         count = lambda c, now: sum(f["control"] == c and (f["where"] == "now") == now for f in findings)
@@ -205,7 +205,7 @@ env:
             json.dump({"gate": gate, "title": title, "repository": E("GITHUB_REPOSITORY"), "commit": E("GITHUB_SHA"), "scope": scope,
                        "controls": controls, "gaps": gaps, "findings": findings}, fh, indent=1)
         n = sum(f["where"] == "now" for f in findings)
-        print(f"#{gate} {GATES[gate][0]}: {n} in current code, {len(findings) - n} in history only, {len(gaps)} gap(s)")
+        print(f"{title}: {n} in current code, {len(findings) - n} in history only, {len(gaps)} gap(s)")
 
 
     def gap(controls, message):
@@ -250,16 +250,15 @@ env:
     def plan():
         if E("GITHUB_EVENT_NAME") != "workflow_dispatch":
             raise SystemExit("::error::This scan starts by hand only (workflow_dispatch). Remove the other triggers from the calling workflow.")
-        names = {alias: g for g, (_, aliases, _) in GATES.items() for alias in [g, *aliases]}
-        asked = [w for w in re.split(r"[\s,;]+", (E("GATES") or "all").lower().replace("#", "")) if w]
-        unknown = [w for w in asked if w not in names and w != "all"]
+        asked = [w for w in re.split(r"[\s,;]+", (E("GATES") or "all").lower()) if w]
+        unknown = [w for w in asked if w not in GATES and w != "all"]
         if unknown or not asked:
             raise SystemExit(f"::error::Unknown gate: {clean(', '.join(unknown)) or '(empty)'}. Use all, or one or more of: "
-                             + ", ".join(f"{g} ({a[0]})" for g, (_, a, _) in GATES.items()))
-        picked = list(GATES) if "all" in asked else [g for g in GATES if g in {names[w] for w in asked}]
-        print("Gates to run: " + ", ".join(f"#{g} {GATES[g][0]}" for g in picked))
+                             + ", ".join(GATES) + ".")
+        picked = list(GATES) if "all" in asked else [g for g in GATES if g in asked]
+        print("Gates to run: " + ", ".join(picked))
         output("gates", json.dumps(picked))
-        output("matrix", json.dumps([{"gate": g, "title": GATES[g][0], "run": GATES[g][1][0]} for g in picked]))
+        output("matrix", json.dumps([{"gate": g, "title": GATES[g][0]} for g in picked]))
 
 
     def fetch():   # actions/checkout leaves out pull request commits, so a secret in a deleted PR branch would be missed
@@ -289,7 +288,7 @@ env:
             return json.load(fh)
 
 
-    # ---------- #301 Secrets: Gitleaks and TruffleHog
+    # ---------- Secrets: Gitleaks and TruffleHog
     def secrets():
         with open(f"{RAW}/gitleaks.toml", "w") as fh:
             fh.write(E("GITLEAKS_TOML"))
@@ -349,10 +348,10 @@ env:
                           + (f"; also in {some(set(files) - {here[0] if here else first['file']}, 3)}" if len(files) > 1 else "")})
         for name in ("gitleaks.json", "trufflehog.json"):   # these hold secret values
             os.remove(f"{RAW}/{name}")
-        save("301", findings, [], scope())
+        save("secrets", findings, [], scope())
 
 
-    # ---------- #303 SAST: Semgrep
+    # ---------- SAST: Semgrep
     LANG = {"python": "py", "javascript": "js jsx mjs cjs", "typescript": "ts tsx mts cts", "java": "java", "kotlin": "kt kts", "scala": "scala", "csharp": "cs",
             "go": "go", "php": "php", "ruby": "rb", "c": "c h", "cpp": "cc cpp cxx hpp hh hxx", "rust": "rs", "swift": "swift", "apex": "cls",
             "bash": "sh bash", "PowerShell": "ps1 psm1", "Visual Basic": "vb", "Objective-C": "m mm", "Perl": "pl pm", "Lua": "lua", "Dart": "dart",
@@ -446,10 +445,10 @@ env:
             gaps.append(gap([], f"Semgrep {kind} in {len(paths)} file(s): {some(paths)}"))
         if marked:
             gaps.append(gap([], f"{marked} finding(s) in current code carry a nosemgrep mark and are not listed"))
-        save("303", current + older, gaps, dict(scope(), languages=dict(files)))
+        save("sast", current + older, gaps, dict(scope(), languages=dict(files)))
 
 
-    # ---------- #221 SCA: Trivy
+    # ---------- SCA: Trivy
     LOCK = re.compile(r"(^|/)(package-lock\.json|yarn\.lock|pnpm-lock\.yaml|bun\.lock|requirements\.txt|Pipfile\.lock|poetry\.lock|uv\.lock|Gemfile\.lock|composer\.lock|"
                       r"Cargo\.lock|go\.mod|pom\.xml|[^/]*gradle\.lockfile|build\.sbt\.lock|packages\.lock\.json|packages\.config|[^/]+\.deps\.json|[^/]*Packages\.props|"
                       r"conan\.lock|mix\.lock|pubspec\.lock|Podfile\.lock|Package\.resolved|environment\.ya?ml)$")
@@ -514,10 +513,10 @@ env:
         binaries = [p for p in now if re.search(r"\.(jar|war|dll|so|a|lib|dylib|whl|nupkg)$", p)]
         if binaries:
             gaps.append(gap(["C-01", "C-02"], f"{len(binaries)} library file(s) committed as binaries, not checked: {some(binaries, 3)}"))
-        save("221", findings, gaps, dict(scope(), sbom=len(parts)))
+        save("sca", findings, gaps, dict(scope(), sbom=len(parts)))
 
 
-    # ---------- #211 Container Scanning: Trivy
+    # ---------- Container Scanning: Trivy
     DOCKERFILE = re.compile(r"(^|/)(Dockerfile[^/]*|[^/]+\.[Dd]ockerfile|Containerfile)$")
 
 
@@ -604,10 +603,10 @@ env:
         findings = merge(found, lambda f: (f["control"], f["file"], f["key"]))
         for f in findings:
             del f["key"]
-        save("211", findings, gaps, dict(scope(), images_built=built, base_images=pulled))
+        save("container", findings, gaps, dict(scope(), images_built=built, base_images=pulled))
 
 
-    # ---------- #205 IaC Security: Trivy
+    # ---------- IaC Security: Trivy
     IDS = {"I-01": ["GATE1"], "I-02": ["AWS107", "AWS105"], "I-03": ["KSV17", "KSV103", "KSV9", "KSV10", "KSV8", "KSV23", "KSV22"], "I-04": ["KSV111", "KSV44"]}
     TF = re.compile(r"\.(tf|tf\.json|tfvars)$")
 
@@ -667,7 +666,7 @@ env:
         bicep = [p for p in now if p.endswith(".bicep")]
         if bicep:
             gaps.append(gap(list(IDS), f"Bicep is not scanned: {some(bicep)}"))
-        save("205", findings, gaps, dict(scope(), other_trivy_findings=other))
+        save("iac", findings, gaps, dict(scope(), other_trivy_findings=other))
 
 
     # ---------- report
@@ -688,16 +687,16 @@ env:
                       f"\"In code now\" means commit `{E('GITHUB_SHA', '')[:7]}`. \"History only\" means an older version, another branch or a pull request.", ""]
         lines += ["| Gate | Control | In code now | History only | Result |", "|---|---|---|---|---|"]
         for g in picked:
-            title, _, controls = GATES[g]
+            title, controls = GATES[g]
             for c, name in controls.items():
-                label = f"| #{g} {title} | {c} {name} |"
+                label = f"| {title} | {c} {name} |"
                 if g in broken:
                     lines.append(f"{label} - | - | **ERROR**, see the job log |")
                     continue
                 mine = [f for f in data[g]["findings"] if f["control"] == c]
                 n = sum(f["where"] == "now" for f in mine)
                 part = any(c in x["controls"] for x in data[g]["gaps"])
-                if (g, c) == ("221", "C-03"):
+                if (g, c) == ("sca", "C-03"):
                     sbom = data[g]["scope"]["sbom"]
                     lines.append(f"{label} {sbom} packages | - | {'SBOM written' if sbom else 'No package found'}{', incomplete' if part else ''} |")
                     continue
@@ -706,12 +705,12 @@ env:
                 lines.append(f"{label} {n} | {len(mine) - n} | {result}{', incomplete' if part else ''} |")
         gaps = [(g, x["text"]) for g in data for x in data[g]["gaps"]]
         if gaps:
-            lines += ["", "## Not covered", "No finding here does not mean no problem.", ""] + [f"- #{g}: {t}" for g, t in gaps]
+            lines += ["", "## Not covered", "No finding here does not mean no problem.", ""] + [f"- {GATES[g][0]}: {t}" for g, t in gaps]
         for g, d in data.items():
             for where, name in (("now", "in code now"), ("history", "history only")):
                 mine = [f for f in d["findings"] if f["where"] == where]
                 if mine:
-                    lines += ["", f"## #{g} {GATES[g][0]}, {name}: {len(mine)}", "", "| Control | Where | Rule | Detail | First commit |", "|---|---|---|---|---|"]
+                    lines += ["", f"## {GATES[g][0]}, {name}: {len(mine)}", "", "| Control | Where | Rule | Detail | First commit |", "|---|---|---|---|---|"]
                 for f in mine[:100]:
                     spot = clean(f["file"]) + (f":{f['line']}" if f.get("line") else "")
                     lines.append(f"| {f['control']} | [{spot}]({f['link']}) | {clean(f['rule'])} | {clean(f['detail'])} | {f['commit'][:7]} {f['date']} |")
@@ -722,9 +721,9 @@ env:
             fh.write(body if len(body.encode()) < 1_000_000 else body.encode()[:900_000].decode("utf-8", "ignore").rsplit("\n", 1)[0] + "\n\nCut here. The full list is in the JSON files.\n")
         print(body)
         for g, t in gaps:
-            print(f"::warning title=#{g} not covered::{t}")
+            print(f"::warning title={GATES[g][0]} not covered::{t}")
         if broken:
-            raise SystemExit("::error::No result from " + ", ".join(f"#{g}" for g in broken))
+            raise SystemExit("::error::No result from " + ", ".join(broken))
 
 
     if __name__ == "__main__":
@@ -1114,7 +1113,7 @@ jobs:
         run: python3 <(printf '%s' "$BASELINE_PY") plan
 
   scan:
-    name: "#${{ matrix.gate }} ${{ matrix.title }}"
+    name: "${{ matrix.title }}"
     needs: [plan]
     runs-on: ubuntu-latest
     timeout-minutes: 350
@@ -1129,20 +1128,20 @@ jobs:
           REPO_URL: ${{ github.server_url }}/${{ github.repository }}
         run: python3 <(printf '%s' "$BASELINE_PY") fetch
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        if: matrix.gate == '303'
+        if: matrix.gate == 'sast'
         with:
           python-version: "3.12"
       - name: "Install Semgrep"
-        if: matrix.gate == '303'
+        if: matrix.gate == 'sast'
         run: pip install --quiet "semgrep==$SEMGREP_VERSION" pyyaml
       - uses: aquasecurity/setup-trivy@81e514348e19b6112ce2a7e3ecbafe19c1e1f567 # v0.3.1
-        if: matrix.gate == '221' || matrix.gate == '211' || matrix.gate == '205'
+        if: matrix.gate == 'sca' || matrix.gate == 'container' || matrix.gate == 'iac'
         with:
           version: ${{ env.TRIVY_VERSION }}
           cache: true
       - name: "Scan all code and history"
         env:
-          SCAN: ${{ matrix.run }}
+          SCAN: ${{ matrix.gate }}
         run: python3 <(printf '%s' "$BASELINE_PY") "$SCAN"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
