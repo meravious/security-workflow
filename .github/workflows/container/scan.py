@@ -1,6 +1,6 @@
 """Container Scanning: Trivy."""
-import collections, os, re, subprocess
-from common import NOW, TMP, checkout_now, clean, gap, left_out, merge, past_files, past_paths, place, scope, some
+import collections, os, re, shutil, subprocess, time
+from common import E, NOW, TMP, checkout, checkout_now, clean, gap, left_out, merge, past_files, past_paths, place, scope, some
 from sarif import save
 from trivy import kev_hits, load_kev, trivy
 
@@ -22,10 +22,23 @@ def base_images(body):
     return images
 
 
+def build(root, path, tag, seconds):
+    """With the whole repository as build context, else the folder of the Dockerfile."""
+    end = time.monotonic() + seconds
+    for context in dict.fromkeys([root, os.path.dirname(f"{root}/{path}")]):
+        try:   # no output: it repeats the build steps, and an old one can hold a secret value
+            if subprocess.run(["docker", "build", "-t", tag, "-f", f"{root}/{path}", context], timeout=max(1, end - time.monotonic()),
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
+                return True
+        except subprocess.TimeoutExpired:
+            pass
+    return False
+
+
 def scan():
     checkout_now()
     info, index, now = past_files(DOCKERFILE.search)
-    kev, found, gaps, users, built, about = load_kev(), [], [], collections.defaultdict(list), 0, {}
+    kev, found, gaps, users, built, old_built, about = load_kev(), [], [], collections.defaultdict(list), 0, 0, {}
     config = trivy("config", ".", "trivy-config", "--misconfig-scanners", "dockerfile")
     for r in config.get("Results") or []:
         for m in r.get("Misconfigurations") or []:
@@ -44,36 +57,51 @@ def scan():
             found.append(dict(f, **at, key=(cve, v["PkgName"], v.get("InstalledVersion"), where),
                               detail=f"{f['detail']}{', ' + where if where else ''} ({'built image' if name.startswith('built') else image})"))
 
-    for i, path in enumerate(sorted(p for p in now if DOCKERFILE.search(p) and "node_modules/" not in p)):
-        at, tag = place(f"now/{path}", info, index, now), f"baseline-scan:{scope()['commit'][:12]}-{i}"
-        with open(f"{NOW}/{path}", errors="replace") as fh:
-            bases = base_images(fh.read())
-        ok = False
-        for context in dict.fromkeys([NOW, os.path.dirname(f"{NOW}/{path}")]):
-            print(f"::group::docker build {clean(path)}", flush=True)
-            try:
-                ok = subprocess.run(["docker", "build", "-t", tag, "-f", f"{NOW}/{path}", context], timeout=3600).returncode == 0
-            except subprocess.TimeoutExpired:
-                pass
-            print("::endgroup::", flush=True)
-            if ok:
-                break
+    def build_and_scan(root, path, at, name, seconds=3600):
+        """True if it built. Then its base images are scanned as part of it, else on their own."""
+        tag = f"baseline-scan:{scope()['commit'][:12]}-{name}"
+        ok = build(root, path, tag, seconds)
+        print(f"{clean(path)} ({at['where']}, {at['commit'][:7]}): {'built' if ok else 'did not build'}", flush=True)
         if ok:
-            scan_image(tag, at, f"built-{i}")
+            scan_image(tag, at, name)
             subprocess.run(["docker", "image", "rm", "-f", tag], stdout=subprocess.DEVNULL)
-            built += 1
-        else:
-            gaps.append(gap(["C-01"], f"{path} did not build, so only its base image is scanned"))
-            for image in bases:
-                users[image].append(at)
-        for image in bases if ok else ():
-            users.setdefault(image, [])   # already scanned as part of the built image
-    for p in past_paths():
-        with open(f"{TMP}/tree/{p}", errors="replace") as fh:
-            at = place(p, info, index, now)
+        return ok
+
+    def add_bases(path, at, ok):
+        with open(f"{TMP}/tree/{path}", errors="replace") as fh:
             for image in base_images(fh.read()):
-                if image not in users or users[image]:
+                if ok:
+                    users.setdefault(image, [])
+                elif image not in users or users[image]:
                     users[image].append(at)
+
+    no_build, no_time, vendored = [], [], []
+    for i, path in enumerate(sorted(p for p in now if DOCKERFILE.search(p))):
+        if "node_modules/" in path:
+            vendored.append(f"now/{path}")
+            continue
+        at = place(f"now/{path}", info, index, now)
+        ok = build_and_scan(NOW, path, at, f"built-{i}")
+        built += ok
+        no_build += [] if ok else [f"now/{path}"]
+        add_bases(f"now/{path}", at, ok)
+    old, end = f"{TMP}/old", time.monotonic() + 60 * float(E("OLD_BUILD_MINUTES"))
+    for p in sorted(past_paths(), key=lambda p: int(p.split("/")[1]), reverse=True):   # newest first
+        at, left, ok = place(p, info, index, now), end - time.monotonic(), False
+        if "node_modules/" in p:
+            vendored.append(p)
+        elif left <= 0:
+            no_time.append(p)
+        else:
+            checkout(old, at["commit"])   # the files of the commit that brought this version
+            ok = build_and_scan(old, at["file"], at, f"built-old-{p.split('/')[1]}", min(3600, left))
+            old_built += ok
+            no_build += [] if ok else [p]
+        add_bases(p, at, ok)
+    shutil.rmtree(old, ignore_errors=True)
+    for why, paths in (("Dockerfile did not build, so only its base image is scanned", no_build), ("Dockerfile in node_modules, not built", vendored),
+                       (f"No time left to build older Dockerfiles ({E('OLD_BUILD_MINUTES')} minutes), so only the base image is scanned", no_time)):
+        gaps += left_out(["C-01"], why, paths)
     pulled, failed = 0, []
     for i, (image, places) in enumerate(users.items()):
         if not places:
@@ -87,9 +115,7 @@ def scan():
             failed.append(image)
     if failed:
         gaps.append(gap(["C-01"], f"Base image(s) not scanned (private, deleted, Windows or set by a build argument): {some(failed)}"))
-    if info:
-        gaps.append(gap(["C-01"], f"{len(info)} older Dockerfile version(s) are not built: only their base images are scanned"))
     findings = merge(found, lambda f: (f["control"], f["file"], f["key"]))
     for f in findings:
         del f["key"]
-    save("container", findings, gaps, dict(scope(), images_built=built, base_images=pulled), lambda t: place(t, info, index, now), about)
+    save("container", findings, gaps, dict(scope(), images_built=built, old_images_built=old_built, base_images=pulled), lambda t: place(t, info, index, now), about)

@@ -102,11 +102,16 @@ def put(root, path, data):
         fh.write(data)
 
 
+def checkout(folder, commit):
+    shutil.rmtree(folder, ignore_errors=True)
+    git("worktree", "prune")
+    git("worktree", "add", "--quiet", "--detach", folder, commit)
+    os.remove(f"{folder}/.git")
+
+
 def checkout_now():
     shutil.rmtree(f"{TMP}/tree", ignore_errors=True)
-    git("worktree", "prune")
-    git("worktree", "add", "--quiet", "--detach", NOW, "refs/baseline/head")
-    os.remove(f"{NOW}/.git")
+    checkout(NOW, "refs/baseline/head")
     os.makedirs(PAST, exist_ok=True)
 
 

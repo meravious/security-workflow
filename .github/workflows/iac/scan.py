@@ -1,5 +1,5 @@
 """IaC Security: Trivy."""
-import os, re, shutil
+import glob, os, re, shutil
 from common import NOW, PAST, RAW, TMP, Blobs, checkout_now, gap, git, history, left_out, merge, past_files, past_paths, place, put, repo_path, scope, some, text
 from sarif import save
 from trivy import trivy
@@ -8,6 +8,36 @@ HERE = os.path.dirname(os.path.abspath(__file__))   # the rules are next to this
 IDS = {"I-01": ["GATE1"], "I-02": ["AWS107", "AWS105"], "I-03": ["KSV17", "KSV103", "KSV9", "KSV10", "KSV8", "KSV23", "KSV22"], "I-04": ["KSV111", "KSV44"]}
 CHART = re.compile(r"Chart\.(yaml|lock)|\.helmignore|values[^/]*\.ya?ml|(templates|charts|crds)/.+")   # the parts of a Helm chart
 TF = re.compile(r"\.(tf|tf\.json|tfvars)$")
+
+
+def use_documents():
+    """Trivy reads an aws_iam_policy_document only when something uses it. Give each one a user, in the scan copy only: the finding still points to the document.
+    Returns the files where Trivy leaves out a policy."""
+    names, partly = {}, []
+    for path in filter(os.path.isfile, glob.glob(f"{TMP}/tree/**/*.tf", recursive=True, include_hidden=True)):
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            body = fh.read()
+        names.setdefault(os.path.dirname(path), set()).update(re.findall(r'(?m)^\s*data\s+"?aws_iam_policy_document"?\s+"?([\w-]+)', body))
+        if any(re.match(r'resource\s+"?aws_iam_role"?\s', block) and len(re.findall(r"(?m)^\s*inline_policy\s*{", block)) > 1 for block in re.split(r"(?m)^(?=\w)", body)):
+            partly.append(os.path.relpath(path, f"{TMP}/tree"))
+    for folder, docs in names.items():
+        if docs:
+            with open(f"{folder}/baseline_scan_policy_users.tf", "w") as fh:
+                for n in sorted(docs):
+                    doc = f"data.aws_iam_policy_document.{n}"
+                    fh.write(f'resource "aws_iam_policy" "baseline_scan_{n}" {{\n  policy = try({doc}.json, {doc}[0].json, values({doc})[0].json)\n}}\n')
+    return partly
+
+
+def ports(places):   # the ports of an open network rule: SSH and RDP in one group are two problems
+    for file, start, end in places:
+        if file.startswith(("now/", "past/")):
+            with open(f"{TMP}/tree/{file}", encoding="utf-8", errors="replace") as fh:
+                block = "".join(fh.readlines()[max(start - 1, 0):end])
+            p = {side.lower(): port for side, port in re.findall(r"""(?i)\b(from|to)_?port["']?\s*[=:]\s*["']?([^\s,"'}]+)""", block)}
+            if p:
+                return ", port " + "-".join(dict.fromkeys(p[s] for s in ("from", "to") if s in p))
+    return ""
 
 
 def scan():
@@ -45,7 +75,7 @@ def scan():
         for path, blob in files:
             put(f"{PAST}/{n}", path, blobs.read(blob))
     print(f"Older Terraform folder and Helm chart versions: {len(seen)}")
-    found, other = [], 0
+    partly, found, other = use_documents(), [], 0
     report = trivy("config", ".", "trivy", "--misconfig-scanners", "terraform,cloudformation,kubernetes,helm", "--config-check", f"{RAW}/checks",
                    "--check-namespaces", "user")
     for r in report.get("Results") or []:
@@ -57,10 +87,12 @@ def scan():
                 other += m["Status"] == "FAIL" and not r["Target"].startswith("past/")
                 continue
             cause = m.get("CauseMetadata") or {}
-            spots = [(r["Target"], cause.get("StartLine", 0))] + [(o["Filename"], o["Location"]["StartLine"]) for o in cause.get("Occurrences") or []]
-            target, line = next((s for s in spots if s[0].startswith(("now/", "past/"))), spots[0])   # a downloaded module: the file that uses it
+            spots = [(r["Target"], cause.get("StartLine", 0), cause.get("EndLine", 0))]
+            spots += [(o["Filename"], o["Location"]["StartLine"], o["Location"]["EndLine"]) for o in cause.get("Occurrences") or []]
+            target, line, _ = next((s for s in spots if s[0].startswith(("now/", "past/"))), spots[0])   # a downloaded module: the file that uses it
+            about = cause.get("Resource", "") + (ports(spots) if control == "I-02" else "")
             found.append(dict(place(target, info, index, now), control=control, rule=m["ID"], line=line,
-                              detail=m["Message"] + (f" ({cause['Resource']})" if cause.get("Resource") else "")))
+                              detail=m["Message"] + (f" ({about.removeprefix(', ')})" if about else "")))
     findings = merge(found, lambda f: (f["control"], f["file"], f["rule"], f["detail"]))
     broken = list(report["broken"])
     for p in [f"now/{p}" for p in now if single(p)] + singles:   # a whole Kubernetes or CloudFormation file that Trivy did not list
@@ -71,6 +103,8 @@ def scan():
             broken.append(p)
     gaps = left_out(list(IDS), "Trivy could not read the file or a module it uses", broken)
     gaps += left_out(list(IDS), "A trivy:ignore comment hides findings", report["ignored"])
+    gaps += left_out(["I-01"], "Trivy reads only the first inline_policy of a role", partly)
+    gaps += left_out(list(IDS), "Trivy does not read nested blocks in Terraform JSON", glob.glob("**/*.tf.json", root_dir=f"{TMP}/tree", recursive=True, include_hidden=True))
     bicep = {p for p, _ in everything if p.endswith(".bicep")}
     if bicep:
         gaps.append(gap(list(IDS), f"Bicep is not scanned: {some(bicep)}"))

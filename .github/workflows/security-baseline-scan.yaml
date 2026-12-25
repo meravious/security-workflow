@@ -29,6 +29,7 @@ env:
   SEMGREP_VERSION: 1.190.0
   SEMGREP_PACKS: default owasp-top-ten cwe-top-25 security-audit command-injection sql-injection xss findsecbugs security-code-scan expressjs
   TRIVY_IMAGE: ghcr.io/aquasecurity/trivy@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36 # v0.77.0
+  OLD_BUILD_MINUTES: 120 # container: time to build older Dockerfile versions, newest first. The report names those that are left
 
 jobs:
   plan:

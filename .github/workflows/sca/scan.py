@@ -1,6 +1,7 @@
 """SCA: Trivy."""
-import json, os, re
-from common import OUT, TMP, Blobs, checkout_now, history, left_out, merge, past_files, past_paths, place, scope
+import json, os, re, urllib.error, urllib.parse, urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from common import OUT, TMP, Blobs, checkout_now, gap, history, left_out, merge, past_files, past_paths, place, scope, some
 from sarif import save
 from trivy import kev_hits, load_kev, trivy, trivy_run
 
@@ -16,11 +17,30 @@ NEEDS = [(r"package\.json", ("package-lock.json", "yarn.lock", "pnpm-lock.yaml",
          (r"Cargo\.toml", ("Cargo.lock",), rb"dependencies\]"), (r"conanfile\.(txt|py)", ("conan.lock",), b""), (r"vcpkg\.json", (), rb'"dependencies"'),
          (r"Package\.swift", ("Package.resolved",), rb"\.package\("), (r"Podfile", ("Podfile.lock",), b""), (r"pubspec\.yaml", ("pubspec.lock",), b"")]
 MANIFEST = re.compile("(^|/)(" + "|".join(pattern for pattern, _, _ in NEEDS) + ")$")
+PYTHON = ("pip", "pipenv", "poetry", "uv")   # these lockfiles have no licences
+RESTRICTIVE = re.compile(r"\b[AL]?GPL(?![ -]compatible)|General Public License|Affero|\bCC[ -]BY[ -](NC|ND|SA)|\bSSPL|\bOSL|\bWTFPL|Commons Clause", re.I)
 BINARY = re.compile(r"\.(jar|war|dll|so|a|lib|dylib|whl|nupkg)$")
 
 
 def lockfile(path, data):   # environment.yml is also a common name for other settings
     return not re.search(r"environment\.ya?ml$", path) or b"dependencies:" in data
+
+
+def pypi_licence(package):   # what the package says on PyPI, or nothing
+    name, version = (urllib.parse.quote(x, safe="") for x in package)
+    for _ in range(3):
+        try:
+            req = urllib.request.Request(f"https://pypi.org/pypi/{name}/{version}/json", headers={"User-Agent": "security-baseline-scan"})
+            info = json.load(urllib.request.urlopen(req, timeout=20))["info"]
+            tags = [c.split(" :: ")[-1] for c in info.get("classifiers") or [] if c.startswith("License :: ") and not c.endswith("OSI Approved")]
+            lines = (info.get("license") or "").strip().splitlines()
+            return info.get("license_expression") or ", ".join(tags) or (lines[0][:80] if lines and lines[0].upper() != "UNKNOWN" else "")
+        except urllib.error.HTTPError as error:
+            if error.code == 404:
+                return ""
+        except (OSError, ValueError):
+            pass
+    return ""
 
 
 def scan():
@@ -43,6 +63,19 @@ def scan():
                         at = place(target, info, index, now)
                         licenses.append(dict(at, control="C-02", rule=lic["Name"], detail=f"{lic.get('PkgName') or at['file']}, category {lic.get('Category', '-')}",
                                              key=(lic["Name"], lic.get("PkgName"))))
+    without = {}   # packages that Trivy lists without a licence
+    for report in reports:
+        for r in report.get("Results") or []:
+            for p in r.get("Packages") or []:
+                if r["Class"] == "lang-pkgs" and not p.get("Licenses") and p.get("Relationship") not in ("root", "workspace"):
+                    without.setdefault((r["Type"] in PYTHON, p["Name"], p.get("Version", "")), set()).add(r["Target"])
+    python = [k for k in without if k[0]]
+    with ThreadPoolExecutor(16) as pool:
+        known = {k: text for k, text in zip(python, pool.map(lambda k: pypi_licence(k[1:]), python)) if text}
+    for k, text in known.items():
+        if RESTRICTIVE.search(text):
+            licenses += [dict(place(t, info, index, now), control="C-02", rule=text, detail=f"{k[1]}, licence from PyPI", key=(text, k[1])) for t in sorted(without[k])]
+    unknown = {f"{name} {version}" for k in without if k not in known for _, name, version in [k]}
     findings = merge(found + licenses, lambda f: (f["control"], f["file"], f["key"]))
     for f in findings:
         del f["key"]
@@ -82,4 +115,6 @@ def scan():
     gaps += left_out(["C-01", "C-02"], "Packages without an exact version (==) are skipped", loose)
     gaps += left_out(["C-01", "C-02"], "Trivy found no package (broken, empty or not supported)", [p for p in given if p not in read and p not in loose])
     gaps += left_out(["C-01", "C-02"], "Libraries committed as binaries are not checked", binaries)
+    if unknown:
+        gaps.append(gap(["C-02"], f"No licence in the lockfile or on PyPI, {len(unknown)} package(s): {some(unknown)}"))
     save("sca", findings, gaps, dict(scope(), sbom=len(parts)), lambda t: place(t, info, index, now))

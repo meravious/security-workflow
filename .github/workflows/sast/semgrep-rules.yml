@@ -280,3 +280,150 @@ rules:
       - pattern: IO.popen("...#{$X}...")
       - pattern: Open3.capture2("...#{$X}...")
       - pattern: Open3.capture3("...#{$X}...")
+
+  # Python: the packs know open(), not Flask's own way to send a file.
+  - id: flask-send-file-from-request
+    mode: taint
+    languages: [python]
+    severity: ERROR
+    message: Request data chooses the file that Flask sends. Use send_from_directory with a fixed folder.
+    metadata: {cwe: ["CWE-22: Path Traversal"]}
+    pattern-sources:
+      - pattern: flask.request
+      - patterns:   # only a path parameter can hold a slash
+          - pattern-inside: |
+              @$APP.$ROUTE($URL, ...)
+              def $F(..., $ARG, ...):
+                ...
+          - metavariable-regex: {metavariable: $URL, regex: ".*<path:.*"}
+          - pattern: $ARG
+    pattern-sanitizers:
+      - pattern: werkzeug.utils.secure_filename(...)
+      - pattern: werkzeug.utils.safe_join(...)
+      - pattern: os.path.basename(...)
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - pattern: flask.send_file($SINK, ...)
+              - pattern: flask.send_from_directory($SINK, ...)
+          - focus-metavariable: $SINK
+
+  # Bash: no public pack has a rule for these four. Input is a script argument, OPTARG or "read". For paths and HTML only web request data (CGI) counts:
+  # the person who starts a script may choose its files. Semgrep drops redirects, here-strings and here-documents, so the -redirect and -heredoc rules read the text:
+  # the input itself, or a variable set from it (reported where it is set).
+  - id: bash-command-from-input
+    mode: taint
+    languages: [bash]
+    severity: ERROR
+    message: Input reaches eval or a shell command string. Call the program directly and pass the input as a quoted argument.
+    metadata: {cwe: ["CWE-78: OS Command Injection"]}
+    pattern-sources: &input
+      - pattern-regex: \$(\{[#!]?)?([1-9@*]|OPTARG\b)
+      - &request
+        pattern-regex: \$(\{[#!]?)?(QUERY_STRING|PATH_INFO|PATH_TRANSLATED|REQUEST_URI|CONTENT_LENGTH|HTTP_(USER_AGENT|REFERER|COOKIE|HOST|ORIGIN|ACCEPT\w*|X_\w+))\b
+      - patterns:   # read NAME, then $NAME
+          - pattern-either:
+              - pattern-inside: |
+                  read ... $NAME ...
+                  ...
+              - pattern-inside: while read ... $NAME ...; do ... done
+          - pattern-regex: \$\{?(?<USED>\w+)
+          - metavariable-comparison: {metavariable: $USED, comparison: str($USED) == str($NAME)}
+    pattern-sinks:
+      - patterns:
+          - pattern: eval ... $CMD ...
+          - focus-metavariable: $CMD
+      - patterns:
+          - pattern-either:
+              - pattern: $SH $C $CMD ...
+              - pattern: sudo ... $SH $C $CMD ...
+          - metavariable-regex: {metavariable: $SH, regex: '^(/usr)?(/bin/)?(ba|da|z|k|a)?sh$'}
+          - metavariable-regex: {metavariable: $C, regex: '^-[a-z]*c$'}
+          - focus-metavariable: $CMD
+  - id: bash-sql-from-input
+    mode: taint
+    languages: [bash]
+    severity: ERROR
+    message: Input is written into a SQL text. Pass it as a value, for example with psql -v or a prepared statement.
+    metadata: {cwe: ["CWE-89: SQL Injection"]}
+    pattern-sources: *input
+    pattern-sinks:
+      - patterns:
+          - pattern: $DB ... $OPT $SQL ...
+          - metavariable-regex: {metavariable: $DB, regex: '^(mysql|mariadb|psql|sqlcmd)$'}
+          - metavariable-regex: {metavariable: $OPT, regex: '^(-[a-zA-Z]*[ecqQ]|--execute|--command)$'}
+          - focus-metavariable: $SQL
+      - patterns:
+          - pattern: sqlite3 ... $FILE $SQL
+          - focus-metavariable: $SQL
+      - patterns:
+          - pattern-either:
+              - pattern: echo ... $SQL ... | $DB ...
+              - pattern: printf ... $SQL ... | $DB ...
+          - metavariable-regex: {metavariable: $DB, regex: '^(mysql|mariadb|psql|sqlcmd|sqlite3)$'}
+          - focus-metavariable: $SQL
+  - id: bash-sql-from-input-heredoc
+    languages: [bash]
+    severity: ERROR
+    message: Input is written into a SQL text. Pass it as a value, for example with psql -v or a prepared statement.
+    metadata: {cwe: ["CWE-89: SQL Injection"]}
+    pattern-either:
+      - patterns: [{pattern-regex: '(?m)^[^\n#]*\b(mysql|mariadb|psql|sqlcmd|sqlite3)\b[^\n]*<<<[^\n]*?(?<USE>\$(\{[#!]?)?([1-9@*]|OPTARG\b))'}, {focus-metavariable: $USE}]
+      - patterns: [{pattern-regex: '(?m)^[^\n#]*\b(mysql|mariadb|psql|sqlcmd|sqlite3)\b[^\n]*<<-?[ \t]*(?<END>\w++)[^\n]*\n(?:(?![ \t]*\g{END}[ \t]*$)[^\n]*\n)*?(?![ \t]*\g{END}[ \t]*$)[^\n]*?(?<USE>\$(\{[#!]?)?([1-9@*]|OPTARG\b))'}, {focus-metavariable: $USE}]
+      - pattern-regex: '(?m)\b(?<VAR>\w+)=[^\n]*\$(\{[#!]?)?([1-9@*]|OPTARG\b)(?=(?s:.*?)^[^\n#]*\b(mysql|mariadb|psql|sqlcmd|sqlite3)\b[^\n]*<<<[^\n]*?\$\{?\g{VAR}\b)'
+      - pattern-regex: '(?m)\b(?<VAR>\w+)=[^\n]*\$(\{[#!]?)?([1-9@*]|OPTARG\b)(?=(?s:.*?)^[^\n#]*\b(mysql|mariadb|psql|sqlcmd|sqlite3)\b[^\n]*<<-?[ \t]*(?<END>\w++)[^\n]*\n(?:(?![ \t]*\g{END}[ \t]*$)[^\n]*\n)*?(?![ \t]*\g{END}[ \t]*$)[^\n]*?\$\{?\g{VAR}\b)'
+  - id: bash-path-from-request
+    mode: taint
+    languages: [bash]
+    severity: ERROR
+    message: Web request data chooses the file. Use basename or a fixed list of names.
+    metadata: {cwe: ["CWE-22: Path Traversal"]}
+    pattern-sources: &web_request
+      - *request
+      - patterns:   # the body of a web form
+          - pattern-inside: |
+              read ... $LEN ... $NAME ...
+              ...
+          - metavariable-regex: {metavariable: $LEN, regex: .*CONTENT_LENGTH.*}
+          - pattern-regex: \$\{?(?<USED>\w+)
+          - metavariable-comparison: {metavariable: $USED, comparison: str($USED) == str($NAME)}
+    pattern-sanitizers:
+      - pattern: $(basename ...)
+    pattern-sinks:
+      - patterns:
+          - pattern: $DO ... $PATH ...
+          - metavariable-regex: {metavariable: $DO, regex: '^(cat|head|tail|source|\.|rm|cp|mv|tar)$'}
+          - pattern-not: head -c ...
+          - focus-metavariable: $PATH
+  - id: bash-html-from-request
+    mode: taint
+    languages: [bash]
+    severity: ERROR
+    message: Web request data is written to the page without encoding. Encode < > & and quotes first.
+    metadata: {cwe: ["CWE-79: Cross-site Scripting"]}
+    pattern-sources: *web_request
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - pattern: echo ... $HTML ...
+              - pattern: printf ... $HTML ...
+          - pattern-not-inside: echo ... | $NEXT ...   # the next command gets the text, not the page
+          - pattern-not-inside: printf ... | $NEXT ...
+          - pattern-not-regex: (?m)^.*[ \t]\d?>>?[ \t]*[&"$/\w.].*$
+          - focus-metavariable: $HTML
+  - id: bash-path-from-request-redirect
+    languages: [bash]
+    severity: ERROR
+    message: Web request data chooses the file to read or write. Use basename or a fixed list of names.
+    metadata: {cwe: ["CWE-22: Path Traversal"]}
+    pattern-either:
+      - patterns: [{pattern-regex: '(?m)(?<=[ \t])\d?[<>]{1,2}[ \t]*"?[\w./-]*(?<USE>\$(\{[#!]?)?(QUERY_STRING|PATH_INFO|PATH_TRANSLATED|REQUEST_URI|HTTP_(USER_AGENT|REFERER|COOKIE|HOST|ORIGIN|ACCEPT\w*|X_\w+))\b)'}, {focus-metavariable: $USE}]
+      - pattern-regex: '(?m)\b(?<VAR>\w+)=(?![^\n]*basename)[^\n]*\$(\{[#!]?)?(QUERY_STRING|PATH_INFO|PATH_TRANSLATED|REQUEST_URI|HTTP_(USER_AGENT|REFERER|COOKIE|HOST|ORIGIN|ACCEPT\w*|X_\w+))\b(?=(?s:.*?)(?<=[ \t])\d?[<>]{1,2}[ \t]*"?[\w./-]*\$\{?\g{VAR}\b)'
+  - id: bash-html-from-request-heredoc
+    languages: [bash]
+    severity: ERROR
+    message: Web request data is written to the page without encoding. Encode < > & and quotes first.
+    metadata: {cwe: ["CWE-79: Cross-site Scripting"]}
+    pattern-either:
+      - patterns: [{pattern-regex: '(?m)^[^\n#]*\bcat\b[^\n]*<<-?[ \t]*(?<END>\w++)[^\n]*\n(?:(?![ \t]*\g{END}[ \t]*$)[^\n]*\n)*?(?![ \t]*\g{END}[ \t]*$)[^\n]*?(?<USE>\$(\{[#!]?)?(QUERY_STRING|PATH_INFO|PATH_TRANSLATED|REQUEST_URI|HTTP_(USER_AGENT|REFERER|COOKIE|HOST|ORIGIN|ACCEPT\w*|X_\w+))\b)'}, {focus-metavariable: $USE}]
+      - pattern-regex: '(?m)\b(?<VAR>\w+)=[^\n]*\$(\{[#!]?)?(QUERY_STRING|PATH_INFO|PATH_TRANSLATED|REQUEST_URI|HTTP_(USER_AGENT|REFERER|COOKIE|HOST|ORIGIN|ACCEPT\w*|X_\w+))\b(?=(?s:.*?)^[^\n#]*\bcat\b[^\n]*<<-?[ \t]*(?<END>\w++)[^\n]*\n(?:(?![ \t]*\g{END}[ \t]*$)[^\n]*\n)*?(?![ \t]*\g{END}[ \t]*$)[^\n]*?\$\{?\g{VAR}\b)'
