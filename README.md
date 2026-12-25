@@ -8,7 +8,7 @@ It starts by hand only.
 |---|---|
 | `secrets` | Gitleaks, TruffleHog |
 | `sast` | Semgrep |
-| `sca` | Trivy, CISA KEV list, PyPI (licences) |
+| `sca` | Trivy, CISA KEV list, PyPI, deps.dev and Maven Central (licences) |
 | `container` | Trivy |
 | `iac` | Trivy |
 
@@ -52,8 +52,9 @@ Type `all` (the default), or one or more gate names separated by commas, for exa
 - "In code now" means the finding is in the newest commit of the main branch. "History only" means it is only in an older version.
 - Findings do not fail the run. A scan that breaks does.
 - Secret values are not written to the log, the summary or the artifacts.
-- Python lockfiles have no licences, so the `sca` gate looks them up on pypi.org. This sends the package names and versions there. A package without a known licence is named in the report.
+- Many lockfiles have no licences, so the `sca` gate looks them up on pypi.org (Python), api.deps.dev (npm, Maven, NuGet, Go, Cargo, RubyGems) and repo1.maven.org. This sends the names and versions of those packages there, also of private ones. A package without a known licence is named in the report.
 - The `container` gate builds every Dockerfile, also each older version, with the files of the commit that brought it. The build runs on the runner and gets today's base image and packages. If it fails, only the base image is scanned. Older versions get 120 minutes in total, newest first (`OLD_BUILD_MINUTES`).
+- A script without a file extension is scanned by the `sast` gate if its first line names the program (`#!/bin/bash`).
 - Bash: Semgrep has no rules of its own for the four controls, so `semgrep-rules.yml` has them. Input is a script argument, `read` or web request data; for file paths and HTML only web request data counts.
 - Not scanned: Git LFS files, submodules, Bicep, nested blocks in Terraform JSON (`.tf.json`), and files that a tool cannot read. The report names each case under "Not covered".
 

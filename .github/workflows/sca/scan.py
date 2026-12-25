@@ -1,5 +1,5 @@
 """SCA: Trivy."""
-import json, os, re, urllib.error, urllib.parse, urllib.request
+import http.client, json, os, re, time, urllib.error, urllib.parse, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from common import OUT, TMP, Blobs, checkout_now, gap, history, left_out, merge, past_files, past_paths, place, scope, some
 from sarif import save
@@ -17,7 +17,9 @@ NEEDS = [(r"package\.json", ("package-lock.json", "yarn.lock", "pnpm-lock.yaml",
          (r"Cargo\.toml", ("Cargo.lock",), rb"dependencies\]"), (r"conanfile\.(txt|py)", ("conan.lock",), b""), (r"vcpkg\.json", (), rb'"dependencies"'),
          (r"Package\.swift", ("Package.resolved",), rb"\.package\("), (r"Podfile", ("Podfile.lock",), b""), (r"pubspec\.yaml", ("pubspec.lock",), b"")]
 MANIFEST = re.compile("(^|/)(" + "|".join(pattern for pattern, _, _ in NEEDS) + ")$")
-PYTHON = ("pip", "pipenv", "poetry", "uv")   # these lockfiles have no licences
+# Where to look up a licence that the lockfile does not hold: Trivy's name of the lockfile type -> system
+SYSTEMS = {**dict.fromkeys(("pip", "pipenv", "poetry", "uv"), "pypi"), **dict.fromkeys(("npm", "yarn", "pnpm", "bun"), "npm"), **dict.fromkeys(("pom", "gradle", "sbt"), "maven"),
+           **dict.fromkeys(("nuget", "dotnet-core", "packages-props"), "nuget"), "gomod": "go", "cargo": "cargo", "bundler": "rubygems"}
 RESTRICTIVE = re.compile(r"\b[AL]?GPL(?![ -]compatible)|General Public License|Affero|\bCC[ -]BY[ -](NC|ND|SA)|\bSSPL|\bOSL|\bWTFPL|Commons Clause", re.I)
 BINARY = re.compile(r"\.(jar|war|dll|so|a|lib|dylib|whl|nupkg)$")
 
@@ -26,21 +28,43 @@ def lockfile(path, data):   # environment.yml is also a common name for other se
     return not re.search(r"environment\.ya?ml$", path) or b"dependencies:" in data
 
 
-def pypi_licence(package):   # what the package says on PyPI, or nothing
-    name, version = (urllib.parse.quote(x, safe="") for x in package)
+def fetch(url, down):   # nothing when there is no such page. After 20 failures the service counts as down, so a scan does not wait for it for hours
     for _ in range(3):
+        if len(down) > 20:
+            break
         try:
-            req = urllib.request.Request(f"https://pypi.org/pypi/{name}/{version}/json", headers={"User-Agent": "security-baseline-scan"})
-            info = json.load(urllib.request.urlopen(req, timeout=20))["info"]
-            tags = [c.split(" :: ")[-1] for c in info.get("classifiers") or [] if c.startswith("License :: ") and not c.endswith("OSI Approved")]
-            lines = (info.get("license") or "").strip().splitlines()
-            return info.get("license_expression") or ", ".join(tags) or (lines[0][:80] if lines and lines[0].upper() != "UNKNOWN" else "")
+            return urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "security-baseline-scan"}), timeout=20).read()
         except urllib.error.HTTPError as error:
-            if error.code == 404:
-                return ""
-        except (OSError, ValueError):
+            if error.code < 500 and error.code not in (408, 429):
+                return b""
+        except (OSError, http.client.HTTPException):
             pass
-    return ""
+        time.sleep(1)
+    down.append(url)
+    return b""
+
+
+def licence(package, down):
+    try:
+        return public_licence(*package, down)
+    except ValueError:   # an answer that is not JSON, for example from a proxy
+        down.append(package)
+        return "", ""
+
+
+def public_licence(system, name, version, down):   # (licence, where it is from), or nothing
+    quote = lambda x: urllib.parse.quote(x, safe="")
+    if system == "pypi":   # deps.dev does not read the classifiers
+        info = json.loads(fetch(f"https://pypi.org/pypi/{quote(name)}/{quote(version)}/json", down) or b'{"info": {}}')["info"]
+        tags = [c.split(" :: ")[-1] for c in info.get("classifiers") or [] if c.startswith("License :: ") and not c.endswith("OSI Approved")]
+        lines = (info.get("license") or "").strip().splitlines()
+        return info.get("license_expression") or ", ".join(tags) or (lines[0][:80] if lines and lines[0].upper() != "UNKNOWN" else ""), "PyPI"
+    names = json.loads(fetch(f"https://api.deps.dev/v3/systems/{system}/packages/{quote(name)}/versions/{quote(version)}", down) or b"{}").get("licenses") or []
+    if system == "maven" and "non-standard" in names:
+        group, _, artifact = name.partition(":")
+        pom = fetch(f"https://repo1.maven.org/maven2/{quote(group).replace('.', '/')}/{quote(artifact)}/{quote(version)}/{quote(artifact)}-{quote(version)}.pom", down)
+        return " OR ".join(re.findall(r"<license>\s*<name>\s*([^<]+?)\s*</name>", pom.decode("utf-8", "replace"))), "Maven Central"
+    return "" if "non-standard" in names else (" OR " if system == "maven" else ", ").join(names), "deps.dev"   # Maven: more than one licence is a choice
 
 
 def scan():
@@ -68,13 +92,13 @@ def scan():
         for r in report.get("Results") or []:
             for p in r.get("Packages") or []:
                 if r["Class"] == "lang-pkgs" and not p.get("Licenses") and p.get("Relationship") not in ("root", "workspace"):
-                    without.setdefault((r["Type"] in PYTHON, p["Name"], p.get("Version", "")), set()).add(r["Target"])
-    python = [k for k in without if k[0]]
+                    without.setdefault((SYSTEMS.get(r["Type"], ""), p["Name"], p.get("Version", "")), set()).add(r["Target"])
+    ask, down = [k for k in without if k[0]], []
     with ThreadPoolExecutor(16) as pool:
-        known = {k: text for k, text in zip(python, pool.map(lambda k: pypi_licence(k[1:]), python)) if text}
-    for k, text in known.items():
-        if RESTRICTIVE.search(text):
-            licenses += [dict(place(t, info, index, now), control="C-02", rule=text, detail=f"{k[1]}, licence from PyPI", key=(text, k[1])) for t in sorted(without[k])]
+        known = {k: v for k, v in zip(ask, pool.map(lambda k: licence(k, down), ask)) if v[0]}
+    for k, (names, source) in known.items():
+        if all(RESTRICTIVE.search(one) for one in names.split(" OR ")):   # "MIT OR GPL-3.0" is free to choose
+            licenses += [dict(place(t, info, index, now), control="C-02", rule=names, detail=f"{k[1]}, licence from {source}", key=(names, k[1])) for t in sorted(without[k])]
     unknown = {f"{name} {version}" for k in without if k not in known for _, name, version in [k]}
     findings = merge(found + licenses, lambda f: (f["control"], f["file"], f["key"]))
     for f in findings:
@@ -116,5 +140,7 @@ def scan():
     gaps += left_out(["C-01", "C-02"], "Trivy found no package (broken, empty or not supported)", [p for p in given if p not in read and p not in loose])
     gaps += left_out(["C-01", "C-02"], "Libraries committed as binaries are not checked", binaries)
     if unknown:
-        gaps.append(gap(["C-02"], f"No licence in the lockfile or on PyPI, {len(unknown)} package(s): {some(unknown)}"))
+        gaps.append(gap(["C-02"], f"No licence in the lockfile or a public registry, {len(unknown)} package(s): {some(unknown)}"))
+    if down:
+        gaps.append(gap(["C-02"], f"{len(down)} licence lookup(s) got no answer, run the gate again"))
     save("sca", findings, gaps, dict(scope(), sbom=len(parts)), lambda t: place(t, info, index, now))

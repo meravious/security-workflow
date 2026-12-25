@@ -1,6 +1,6 @@
 """SAST: Semgrep."""
 import collections, json, os, re, urllib.request
-from common import E, NOW, RAW, TMP, checkout_now, gap, left_out, merge, past_files, past_paths, place, run, scope, some
+from common import E, NOW, RAW, TMP, checkout_now, gap, left_out, merge, past_files, past_paths, place, repo_path, run, scope, some
 from sarif import save
 
 HERE = os.path.dirname(os.path.abspath(__file__))   # the rules are next to this file
@@ -11,6 +11,8 @@ LANG = {"python": "py", "javascript": "js jsx mjs cjs", "typescript": "ts tsx mt
 EXT = {e: lang for lang, exts in LANG.items() for e in exts.split()}
 SAME = {"kt": "kotlin", "js": "javascript", "ts": "typescript", "py": "python", "golang": "go", "c#": "csharp", "c++": "cpp", "sh": "bash"}
 TEMPLATES = {"html", "htm", "vue", "svelte", "ejs", "erb", "jinja", "j2", "jsp", "cshtml", "razor", "twig", "mustache", "hbs", "tf", "yml", "yaml"}
+SHELLS = dict.fromkeys(("sh", "bash", "dash", "ksh", "zsh"), "bash")
+PROGRAMS = {**SHELLS, "python": "python", "node": "javascript", "ruby": "ruby", "php": "php", "perl": "Perl", "lua": "Lua"}   # first line of a script without a file extension
 CWES = {"78": "C-01", "22": "C-02", "89": "C-03", "79": "C-04"}
 LIMIT = 1_000_000   # bytes, Semgrep's own limit
 
@@ -23,6 +25,11 @@ def cwes(meta):
 
 def ext(path):
     return path.rsplit(".", 1)[-1].lower() if "." in path.rsplit("/", 1)[-1] else ""
+
+
+def script(data):   # the language of a file without an extension, from its first line
+    m = re.match(rb"#!\s*(?:\S*/)?(?:env\s+(?:-\S+\s+|\w+=\S+\s+)*(?:\S*/)?)?([a-z]+)", data)
+    return PROGRAMS.get(m[1].decode()) if m else None
 
 
 def scan():
@@ -45,9 +52,20 @@ def scan():
         json.dump({"rules": list(rules.values())}, fh)
     print(f"Semgrep rules for CWE-78, 22, 89 and 79: {len(rules)}")
     want = lambda p: (ext(p) in EXT or ext(p) in TEMPLATES) and not p.startswith(".github/")
+    bare = lambda p: "." not in p.rsplit("/", 1)[-1] and not p.startswith(".github/")
     checkout_now()
     big_old = []   # Semgrep does not read files over 1 MB
-    info, index, now = past_files(want, lambda p, data: len(data) <= LIMIT or big_old.append(p))
+    info, index, now = past_files(lambda p: want(p) or bare(p), lambda p, data: (want(p) or script(data)) and (len(data) <= LIMIT or big_old.append(p)))
+    scripts = {}   # Semgrep reads a file without an extension only if it may be executed and names a program it knows: see to both in the scan copy
+    for p in [f"now/{p}" for p in now if bare(p)] + [p for p in past_paths() if bare(repo_path(p))]:
+        with open(f"{TMP}/tree/{p}", "rb") as fh:
+            data = fh.read()
+        if lang := script(data):
+            scripts[p] = lang
+            program = {"python": "python3", "javascript": "node"}.get(lang, lang.lower())
+            with open(f"{TMP}/tree/{p}", "wb") as fh:
+                fh.write(f"#!/usr/bin/env {program}\n".encode() + data.partition(b"\n")[2])
+            os.chmod(f"{TMP}/tree/{p}", 0o755)
     with open(f"{TMP}/tree/.semgrepignore", "w") as fh:   # Semgrep skips tests, build and vendor folders without this file
         fh.write("node_modules/\n*.min.js\n")
     run("semgrep", "scan", "--metrics=off", "--disable-version-check", "--no-git-ignore", "--disable-nosem", "--quiet", "--json",
@@ -84,19 +102,21 @@ def scan():
     for f in current + older:
         del f["code"]
     gaps, files = [], collections.Counter(EXT[ext(p)] for p in {p for p, _ in index} | set(now) if ext(p) in EXT and not p.startswith(".github/"))
+    files.update({repo_path(p): lang for p, lang in scripts.items()}.values())
     for lang, n in files.most_common():
         missing = [c for c in CWES.values() if c not in covered[lang]]
         if missing:
             gaps.append(gap(missing, f"{lang}: {n} file(s), Semgrep has no rule for {', '.join(sorted(missing))}"))
-    big = [p for p in now if want(p) and os.path.isfile(f"{NOW}/{p}") and os.path.getsize(f"{NOW}/{p}") > LIMIT]
+    big = [p for p in now if (want(p) or f"now/{p}" in scripts) and os.path.isfile(f"{NOW}/{p}") and os.path.getsize(f"{NOW}/{p}") > LIMIT]
     if big:
         gaps.append(gap(list(CWES.values()), f"Over 1 MB, not scanned: {some(big)}"))
     if big_old:
         gaps.append(gap(list(CWES.values()), f"{len(big_old)} older file version(s) over 1 MB, not scanned: {some(set(big_old))}"))
     done = {p.removeprefix("./") for p in data["paths"]["scanned"]}
-    files_given = [f"now/{p}" for p in now if want(p) and p not in big] + past_paths()
+    files_given = [f"now/{p}" for p in now if p not in big] + past_paths()
+    language = lambda p: scripts.get(p) or (EXT.get(ext(p)) if want(repo_path(p)) else None)
     gaps += left_out(list(CWES.values()), "Skipped by Semgrep (node_modules, minified or an ignore file)",
-                     [p for p in files_given if ext(p) in EXT and covered[EXT[ext(p)]] and p not in done])
+                     [p for p in files_given if language(p) and covered[language(p)] and p not in done])
     broken = collections.defaultdict(set)
     for e in data["errors"]:
         kind = e["type"] if isinstance(e["type"], str) else e["type"][0]
