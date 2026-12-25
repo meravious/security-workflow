@@ -1,9 +1,9 @@
 """Container Scanning: Trivy."""
-import collections, glob, os, re, subprocess
-from common import NOW, PAST, checkout_now, clean, gap, merge, past_files, place, save, scope, some
+import collections, os, re, subprocess
+from common import NOW, TMP, checkout_now, clean, gap, left_out, merge, past_files, past_paths, place, save, scope, some
 from trivy import kev_hits, load_kev, trivy
 
-DOCKERFILE = re.compile(r"(^|/)(Dockerfile[^/]*|[^/]+\.[Dd]ockerfile|Containerfile)$")
+DOCKERFILE = re.compile(r"(^|/)(Dockerfile[^/]*|[^/]+\.dockerfile|Containerfile)(?<!\.dockerignore)$", re.I)
 
 
 def base_images(body):
@@ -31,6 +31,9 @@ def scan():
             if m["Status"] == "FAIL" and re.search(r"DS-?0*2$", m["ID"]):
                 line = (m.get("CauseMetadata") or {}).get("StartLine") or 1
                 found.append(dict(place(r["Target"], info, index, now), control="C-02", rule=m["ID"], line=line, detail=m["Message"], key="root"))
+
+    given = [f"now/{p}" for p in now if DOCKERFILE.search(p)] + past_paths()
+    gaps += left_out(["C-02"], "Trivy could not read the Dockerfile", [p for p in given if p not in config["read"]])
 
     def scan_image(image, at, name, *extra):
         report = trivy("image", image, name, "--scanners", "vuln", *extra)
@@ -63,14 +66,12 @@ def scan():
                 users[image].append(at)
         for image in bases if ok else ():
             users.setdefault(image, [])   # already scanned as part of the built image
-    for n in info:
-        for p in glob.glob(f"{PAST}/{n}/**", recursive=True, include_hidden=True):
-            if os.path.isfile(p):
-                with open(p, errors="replace") as fh:
-                    at = place(p, info, index, now)
-                    for image in base_images(fh.read()):
-                        if image not in users or users[image]:
-                            users[image].append(at)
+    for p in past_paths():
+        with open(f"{TMP}/tree/{p}", errors="replace") as fh:
+            at = place(p, info, index, now)
+            for image in base_images(fh.read()):
+                if image not in users or users[image]:
+                    users[image].append(at)
     pulled, failed = 0, []
     for i, (image, places) in enumerate(users.items()):
         if not places:

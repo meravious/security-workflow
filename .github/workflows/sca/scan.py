@@ -1,70 +1,84 @@
 """SCA: Trivy."""
 import json, os, re
-from common import NOW, OUT, TMP, checkout_now, gap, merge, past_files, place, save, scope, some
+from common import OUT, TMP, Blobs, checkout_now, history, left_out, merge, past_files, past_paths, place, save, scope
 from trivy import kev_hits, load_kev, trivy, trivy_run
 
-LOCK = re.compile(r"(^|/)(package-lock\.json|yarn\.lock|pnpm-lock\.yaml|bun\.lock|requirements\.txt|Pipfile\.lock|poetry\.lock|uv\.lock|Gemfile\.lock|composer\.lock|"
+LOCK = re.compile(r"(^|/)(package-lock\.json|yarn\.lock|pnpm-lock\.yaml|bun\.lock|requirements[^/]*\.txt|requirements/[^/]+\.txt|Pipfile\.lock|poetry\.lock|uv\.lock|Gemfile\.lock|composer\.lock|"
                   r"Cargo\.lock|go\.mod|pom\.xml|[^/]*gradle\.lockfile|build\.sbt\.lock|packages\.lock\.json|packages\.config|[^/]+\.deps\.json|[^/]*Packages\.props|"
                   r"conan\.lock|mix\.lock|pubspec\.lock|Podfile\.lock|Package\.resolved|environment\.ya?ml)$")
 NEEDS = [(r"package\.json", ("package-lock.json", "yarn.lock", "pnpm-lock.yaml", "bun.lock"), rb'"(dev|peer|optional)?[dD]ependencies"\s*:\s*\{\s*"'),
          (r"[^/]+\.(cs|vb|fs)proj", ("packages.lock.json", "packages.config", "Directory.Packages.props"), rb"<PackageReference"),
          (r"build\.gradle(\.kts)?", ("gradle.lockfile",), rb"\bdependencies\b"),
          (r"pyproject\.toml", ("poetry.lock", "uv.lock", "requirements.txt"), rb"dependencies"),
+         (r"setup\.py", ("poetry.lock", "uv.lock", "requirements.txt"), rb"install_requires"), (r"build\.sbt", ("build.sbt.lock",), rb"libraryDependencies"),
          (r"Pipfile", ("Pipfile.lock",), b""), (r"Gemfile", ("Gemfile.lock",), b""), (r"composer\.json", ("composer.lock",), rb'"require'),
          (r"Cargo\.toml", ("Cargo.lock",), rb"dependencies\]"), (r"conanfile\.(txt|py)", ("conan.lock",), b""), (r"vcpkg\.json", (), rb'"dependencies"'),
          (r"Package\.swift", ("Package.resolved",), rb"\.package\("), (r"Podfile", ("Podfile.lock",), b""), (r"pubspec\.yaml", ("pubspec.lock",), b"")]
+MANIFEST = re.compile("(^|/)(" + "|".join(pattern for pattern, _, _ in NEEDS) + ")$")
+BINARY = re.compile(r"\.(jar|war|dll|so|a|lib|dylib|whl|nupkg)$")
+
+
+def lockfile(path, data):   # environment.yml is also a common name for other settings
+    return not re.search(r"environment\.ya?ml$", path) or b"dependencies:" in data
 
 
 def scan():
     checkout_now()
-    info, index, now = past_files(LOCK.search)
+    info, index, now = past_files(LOCK.search, lockfile)
     kev, found, licenses = load_kev(), [], []
-    reports = [trivy("fs", "now", "trivy-now", "--scanners", "vuln,license")]
+    # Trivy skips a folder "dev" at the top of what it scans, so it starts one folder higher and gets the other half as --skip-dirs
+    pip = ["--file-patterns", r"pip:(^|/)requirements[^/]*\.txt$", "--file-patterns", r"pip:(^|/)requirements/[^/]+\.txt$"]
+    reports = [trivy("fs", ".", "trivy-now", "--scanners", "vuln,license", "--skip-dirs", "past", *pip)]
     if info:   # offline: no Maven Central request for each old pom.xml version
-        reports.append(trivy("fs", "past", "trivy-past", "--scanners", "vuln,license", "--offline-scan"))
-    for prefix, report in zip(("now", "past"), reports):
+        reports.append(trivy("fs", ".", "trivy-past", "--scanners", "vuln,license", "--skip-dirs", "now", "--offline-scan", *pip))
+    for report in reports:
         for target, v, cve, f in kev_hits(report, kev):
-            found.append(dict(f, **place(f"{prefix}/{target}", info, index, now), key=(cve, v["PkgName"], v.get("InstalledVersion"))))
+            found.append(dict(f, **place(target, info, index, now), key=(cve, v["PkgName"], v.get("InstalledVersion"))))
         for r in report.get("Results") or []:
             for lic in r.get("Licenses") or []:
                 if lic.get("Severity") in ("CRITICAL", "HIGH"):   # Trivy: forbidden or restricted
-                    target = lic.get("FilePath") or r["Target"]
-                    if not os.path.exists(f"{TMP}/tree/{prefix}/{target}"):
-                        target = r["Target"]
-                    if not os.path.exists(f"{TMP}/tree/{prefix}/{target}") and prefix == "past":
-                        continue
-                    licenses.append(dict(place(f"{prefix}/{target}", info, index, now), control="C-02", rule=lic["Name"],
-                                         detail=f"{lic.get('PkgName') or target}, category {lic.get('Category', '-')}", key=(lic["Name"], lic.get("PkgName"))))
+                    target = next((t for t in (lic.get("FilePath"), r["Target"]) if t and os.path.exists(f"{TMP}/tree/{t}")), None)
+                    if target:
+                        at = place(target, info, index, now)
+                        licenses.append(dict(at, control="C-02", rule=lic["Name"], detail=f"{lic.get('PkgName') or at['file']}, category {lic.get('Category', '-')}",
+                                             key=(lic["Name"], lic.get("PkgName"))))
     findings = merge(found + licenses, lambda f: (f["control"], f["file"], f["key"]))
     for f in findings:
         del f["key"]
-    trivy_run("fs", "--format", "cyclonedx", "--output", f"{OUT}/sbom.cdx.json", "now")
+    trivy_run("fs", "--format", "cyclonedx", "--output", f"{OUT}/sbom.cdx.json", "--skip-dirs", "past", *pip, ".")
     with open(f"{OUT}/sbom.cdx.json") as fh:
-        parts = [c for c in json.load(fh).get("components") or [] if c.get("type") == "library"]
-    gaps, names = [], set(now)
-    for pattern, locks, uses in NEEDS:
-        bare = []
-        for p in now:
-            folder, _, name = p.rpartition("/")
-            if not re.fullmatch(pattern, name) or "node_modules/" in p:
-                continue
-            with open(f"{NOW}/{p}", "rb") as fh:
-                if not re.search(uses, fh.read()):
-                    continue
-            parents = [folder] + [folder.rsplit("/", i)[0] for i in range(1, folder.count("/") + 1)] + [""]
-            if not any((f"{d}/{lock}" if d else lock) in names for d in parents for lock in locks):
-                bare.append(p)
-        if bare:
-            gaps.append(gap(["C-01", "C-02", "C-03"], f"No lockfile, so Trivy cannot read the versions: {some(bare)}"))
-    loose = []
-    for p in now:
-        if p.rsplit("/", 1)[-1] == "requirements.txt":
-            with open(f"{NOW}/{p}", errors="replace") as fh:
-                if any(re.match(r"\s*[A-Za-z]", row) and "==" not in row for row in fh):
-                    loose.append(p)
-    if loose:
-        gaps.append(gap(["C-01", "C-02"], f"Packages without an exact version (==) are skipped: {some(loose)}"))
-    binaries = [p for p in now if re.search(r"\.(jar|war|dll|so|a|lib|dylib|whl|nupkg)$", p)]
-    if binaries:
-        gaps.append(gap(["C-01", "C-02"], f"{len(binaries)} library file(s) committed as binaries, not checked: {some(binaries, 3)}"))
+        sbom = fh.read().replace('"now/', '"')
+    with open(f"{OUT}/sbom.cdx.json", "w") as fh:
+        fh.write(sbom)
+    parts = [c for c in json.loads(sbom).get("components") or [] if c.get("type") == "library"]
+    # What Trivy could not check
+    given, loose, bare, binaries = [], [], [], []
+    for p in [f"now/{p}" for p in now if LOCK.search(p)] + past_paths():
+        with open(f"{TMP}/tree/{p}", "rb") as fh:
+            body = fh.read()
+        if lockfile(p, body):
+            given.append(p)
+            if p.endswith(".txt") and re.search(rb"(?m)^[ \t]*[A-Za-z](?!.*==)", body):
+                loose.append(p)
+    every, blobs, order, locked = history(lambda p: MANIFEST.search(p) or BINARY.search(p) or LOCK.search(p)), Blobs(), {}, {}
+    for (p, _), (commit, _) in every.items():   # oldest first
+        order.setdefault(commit, len(order))
+        if LOCK.search(p):
+            locked.setdefault(p, order[commit])
+    for (p, blob), (commit, _) in every.items():
+        current = now.get(p) == blob
+        at, (folder, _, name) = f"now/{p}" if current else f"past/-/{p}", p.rpartition("/")
+        if BINARY.search(p):
+            binaries.append(at)
+        for pattern, locks, uses in NEEDS:
+            if re.fullmatch(pattern, name) and "node_modules/" not in p and re.search(uses, blobs.read(blob)):
+                parents = [folder] + [folder.rsplit("/", i)[0] for i in range(1, folder.count("/") + 1)] + [""]
+                near = [f"{d}/{lock}" if d else lock for d in parents for lock in locks]
+                if not any(lock in now if current else locked.get(lock, len(order)) <= order[commit] for lock in near):
+                    bare.append(at)
+    read = {target for report in reports for target in report["read"]}
+    gaps = left_out(["C-01", "C-02", "C-03"], "No lockfile, so Trivy cannot read the versions", bare)
+    gaps += left_out(["C-01", "C-02"], "Packages without an exact version (==) are skipped", loose)
+    gaps += left_out(["C-01", "C-02"], "Trivy found no package (broken, empty or not supported)", [p for p in given if p not in read and p not in loose])
+    gaps += left_out(["C-01", "C-02"], "Libraries committed as binaries are not checked", binaries)
     save("sca", findings, gaps, dict(scope(), sbom=len(parts)))

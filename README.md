@@ -49,6 +49,7 @@ Type `all` (the default), or one or more gate names separated by commas, for exa
 - "In code now" means the finding is in the newest commit of the main branch. "History only" means it is only in an older version.
 - Findings do not fail the run. A scan that breaks does.
 - Secret values are not written to the log, the summary or the artifacts.
+- Not scanned: Git LFS files, submodules, Bicep, and files that a tool cannot read. Old Dockerfiles are not built, only their base images are scanned. The report names each case under "Not covered".
 
 ## Files
 

@@ -1,5 +1,5 @@
 """Shared by all parts: paths, the gate list, git reading, placing and saving findings."""
-import json, os, re, shutil, subprocess, urllib.parse
+import glob, json, os, re, shutil, subprocess, urllib.parse
 
 E = os.environ.get
 TMP = E("RUNNER_TEMP", "/tmp") + "/baseline"
@@ -15,7 +15,7 @@ GATES = {
 }
 
 
-def run(*cmd, ok=(0,), quiet=False, **kw):
+def run(*cmd, ok=(0,), **kw):
     p = subprocess.run([str(c) for c in cmd], **kw)
     if p.returncode not in ok:
         raise SystemExit(f"::error::{cmd[0]} {cmd[1] if len(cmd) > 1 else ''} stopped with exit code {p.returncode}")
@@ -126,6 +126,19 @@ def past_files(want, keep=lambda path, data: True):
     return info, index, now
 
 
+def past_paths():   # the older versions written for the scanner, as "past/<n>/<path>"
+    return [os.path.relpath(p, f"{TMP}/tree") for p in glob.glob(f"{PAST}/**", recursive=True, include_hidden=True) if os.path.isfile(p)]
+
+
+def repo_path(p):   # "now/<path>" or "past/<n>/<path>" -> path, empty for the top folder
+    return "/".join(p.split("/")[1 if p.startswith("now") else 2:])
+
+
+def left_out(controls, why, paths):   # a gap for "now/<path>" and "past/<n>/<path>" files, or none
+    names = {(repo_path(p) or "chart at the repository root") + (" (older version)" if p.startswith("past/") else "") for p in paths}
+    return [gap(controls, f"{why}, {len(names)} file(s): {some(names)}")] if names else []
+
+
 def place(target, info, index, now):   # scanner path -> where, repo path, first commit, date
     target = target.removeprefix(f"{TMP}/tree/").removeprefix("./")
     if target.startswith("past/"):
@@ -162,6 +175,8 @@ def save(gate, findings, gaps, scope):
     findings.sort(key=lambda f: (f["where"] != "now", f["control"], not f.get("live"), f["file"], f.get("line", 0)))
     title, names = GATES[gate]
     commit = scope.pop("commit")
+    if not_fetched := scope.pop("not_fetched"):
+        gaps = gaps + [gap(list(names), f"Not fetched, so not scanned: {not_fetched}")]
     for f in findings:
         f.update(control_name=names[f["control"]], link=link(gate, f, commit))
     count = lambda c, now: sum(f["control"] == c and (f["where"] == "now") == now for f in findings)

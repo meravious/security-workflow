@@ -1,5 +1,5 @@
 """Trivy and the CISA KEV list, used by the sca, container and iac gates."""
-import json, os, urllib.request
+import json, os, re, urllib.request
 from common import E, RAW, TMP, clean, run
 
 KEV_URLS = ["https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json",
@@ -29,17 +29,29 @@ def kev_hits(report, kev):
                     f"in KEV since {kev[cve]['dateAdded']}, ransomware use: {kev[cve]['knownRansomwareCampaignUse']}"}
 
 
-def trivy_run(kind, *args):
+def trivy_run(kind, *args, **kw):
     """Trivy from its pinned image: same paths inside and outside, files owned by this user, one database folder for all calls of the job."""
     cache, sock = f"{TMP}/trivy-cache", "/var/run/docker.sock"
     os.makedirs(cache, exist_ok=True)
     local = kind == "image" and "remote" not in args   # only an image built on this machine needs the Docker socket
     run("docker", "run", "--rm", "--user", f"{os.getuid()}:{os.getgid()}", "-v", f"{TMP}:{TMP}", "-w", f"{TMP}/tree",
         *(["-v", f"{sock}:{sock}", "--group-add", os.stat(sock).st_gid] if local else []),
-        E("TRIVY_IMAGE"), kind, "--cache-dir", cache, "--quiet", "--timeout", "5h", *args)
+        E("TRIVY_IMAGE"), kind, "--cache-dir", cache, *([] if kind == "config" else ["--quiet"]), "--timeout", "5h", *args, **kw)
 
 
 def trivy(kind, target, name, *extra):
-    trivy_run(kind, "--format", "json", "--output", f"{RAW}/{name}.json", *extra, target)
+    log = f"{RAW}/{name}.log"
+    try:
+        with open(log, "w") as fh:
+            trivy_run(kind, "--format", "json", "--output", f"{RAW}/{name}.json", *extra, target, stderr=fh)
+    finally:
+        with open(log, errors="replace") as fh:
+            messages = fh.read()
+        print(messages, end="")
     with open(f"{RAW}/{name}.json") as fh:
-        return json.load(fh)
+        report = json.load(fh)
+    # Trivy names each file it read as a target. A Terraform file, module or chart that it cannot read is only in its messages.
+    report["read"] = {r["Target"] for r in report.get("Results") or []}
+    report["broken"] = set(re.findall(r'(?:Error parsing file|Skipping chart|Failed to load module).*?(?:file_path|loc)="([^":]+)', messages))
+    report["ignored"] = set(re.findall(r'Ignore finding.*?range="?([^\s":]+)', messages))
+    return report

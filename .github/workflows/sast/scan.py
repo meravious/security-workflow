@@ -1,6 +1,6 @@
 """SAST: Semgrep."""
 import collections, json, os, re, urllib.request
-from common import E, NOW, RAW, TMP, checkout_now, gap, merge, past_files, place, run, save, scope, some
+from common import E, NOW, RAW, TMP, checkout_now, gap, left_out, merge, past_files, past_paths, place, run, save, scope, some
 
 HERE = os.path.dirname(os.path.abspath(__file__))   # the rules are next to this file
 LANG = {"python": "py", "javascript": "js jsx mjs cjs", "typescript": "ts tsx mts cts", "java": "java", "kotlin": "kt kts", "scala": "scala", "csharp": "cs",
@@ -83,15 +83,15 @@ def scan():
         missing = [c for c in CWES.values() if c not in covered[lang]]
         if missing:
             gaps.append(gap(missing, f"{lang}: {n} file(s), Semgrep has no rule for {', '.join(sorted(missing))}"))
-    big = [p for p in now if ext(p) in EXT and os.path.isfile(f"{NOW}/{p}") and os.path.getsize(f"{NOW}/{p}") > LIMIT]
+    big = [p for p in now if want(p) and os.path.isfile(f"{NOW}/{p}") and os.path.getsize(f"{NOW}/{p}") > LIMIT]
     if big:
         gaps.append(gap(list(CWES.values()), f"Over 1 MB, not scanned: {some(big)}"))
-    if big_old := [p for p in big_old if ext(p) in EXT]:
+    if big_old:
         gaps.append(gap(list(CWES.values()), f"{len(big_old)} older file version(s) over 1 MB, not scanned: {some(set(big_old))}"))
     done = {p.removeprefix("./") for p in data["paths"]["scanned"]}
-    left = [p for p in now if ext(p) in EXT and covered[EXT[ext(p)]] and not p.startswith(".github/") and p not in big and f"now/{p}" not in done]
-    if left:
-        gaps.append(gap(list(CWES.values()), f"{len(left)} file(s) skipped by Semgrep (node_modules, minified or an ignore file): {some(left)}"))
+    files_given = [f"now/{p}" for p in now if want(p) and p not in big] + past_paths()
+    gaps += left_out(list(CWES.values()), "Skipped by Semgrep (node_modules, minified or an ignore file)",
+                     [p for p in files_given if ext(p) in EXT and covered[EXT[ext(p)]] and p not in done])
     broken = collections.defaultdict(set)
     for e in data["errors"]:
         kind = e["type"] if isinstance(e["type"], str) else e["type"][0]
