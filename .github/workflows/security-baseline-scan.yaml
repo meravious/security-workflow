@@ -33,7 +33,7 @@ env:
     """Security baseline scan: run the gate tools (#301 #303 #221 #211 #205) on all code and all history.
     Embedded in security-baseline-scan.yaml by scripts/build.py. Edit it here, then run build.py.
     usage: baseline.py plan | fetch | secrets | sast | sca | container | iac | report"""
-    import collections, csv, datetime, glob, hashlib, json, os, re, shutil, subprocess, sys, urllib.parse, urllib.request
+    import collections, datetime, glob, hashlib, json, os, re, shutil, subprocess, sys, urllib.parse, urllib.request
 
     E = os.environ.get
     TMP = E("RUNNER_TEMP", "/tmp") + "/baseline"
@@ -187,11 +187,23 @@ env:
         return list(out.values())
 
 
+    def link(gate, f):
+        sha, line = E("GITHUB_SHA") if f["where"] == "now" else f["commit"], f.get("line")
+        path = urllib.parse.quote(f["file"].encode("utf-8", "surrogateescape"))
+        return f"{E('GITHUB_SERVER_URL')}/{E('GITHUB_REPOSITORY')}/blob/{sha}/{path}" + (f"#L{line}" if line and gate != "301" else "")
+
+
     def save(gate, findings, gaps, scope):
         os.makedirs(OUT, exist_ok=True)
         findings.sort(key=lambda f: (f["where"] != "now", f["control"], not f.get("live"), f["file"], f.get("line", 0)))
-        with open(f"{OUT}/{gate}.json", "w") as fh:
-            json.dump({"gate": gate, "scope": scope, "gaps": gaps, "findings": findings}, fh, indent=1)
+        title, _, names = GATES[gate]
+        for f in findings:
+            f.update(control_name=names[f["control"]], link=link(gate, f))
+        count = lambda c, now: sum(f["control"] == c and (f["where"] == "now") == now for f in findings)
+        controls = [{"id": c, "name": name, "in_code_now": count(c, True), "history_only": count(c, False)} for c, name in names.items()]
+        with open(f"{OUT}/{gate}.json", "w") as fh:   # the report of this gate
+            json.dump({"gate": gate, "title": title, "repository": E("GITHUB_REPOSITORY"), "commit": E("GITHUB_SHA"), "scope": scope,
+                       "controls": controls, "gaps": gaps, "findings": findings}, fh, indent=1)
         n = sum(f["where"] == "now" for f in findings)
         print(f"#{gate} {GATES[gate][0]}: {n} in current code, {len(findings) - n} in history only, {len(gaps)} gap(s)")
 
@@ -660,7 +672,7 @@ env:
 
     # ---------- report
     def report():
-        picked, base = json.loads(E("PICKED")), f"{E('GITHUB_SERVER_URL')}/{E('GITHUB_REPOSITORY')}"
+        picked = json.loads(E("PICKED"))
         data, broken = {}, []
         for g in picked:
             files = glob.glob(f"{E('RESULTS', 'results')}/**/{g}.json", recursive=True)
@@ -669,7 +681,7 @@ env:
                     data[g] = json.load(fh)
             else:
                 broken.append(g)
-        lines, rows = [f"# Security baseline scan: {clean(E('GITHUB_REPOSITORY'))}", ""], []
+        lines = [f"# Security baseline scan: {clean(E('GITHUB_REPOSITORY'))}", "", "Full report: one JSON file per gate, in the artifacts `baseline-<gate>`.", ""]
         if data:
             s = next(iter(data.values()))["scope"]
             lines += [f"Scanned: {s['commits']} commits on {s['branches']} branches, {s['tags']} tags and {s['pull requests']} pull requests. "
@@ -700,26 +712,14 @@ env:
                 mine = [f for f in d["findings"] if f["where"] == where]
                 if mine:
                     lines += ["", f"## #{g} {GATES[g][0]}, {name}: {len(mine)}", "", "| Control | Where | Rule | Detail | First commit |", "|---|---|---|---|---|"]
-                for i, f in enumerate(mine):
-                    line = f.get("line") or 0
-                    spot = clean(f["file"]) + (f":{line}" if line else "")
-                    sha = E("GITHUB_SHA") if where == "now" else f["commit"]
-                    url = f"{base}/blob/{sha}/{urllib.parse.quote(f['file'].encode('utf-8', 'surrogateescape'))}" + (f"#L{line}" if line and g != "301" else "")
-                    if i < 100:
-                        lines.append(f"| {f['control']} | [{spot}]({url}) | {clean(f['rule'])} | {clean(f['detail'])} | {f['commit'][:7]} {f['date']} |")
-                    rows.append([f"#{g}", f["control"], GATES[g][2][f["control"]], where, f["file"], line or "", f["rule"], f["detail"],
-                                 "yes" if f.get("live") else "", f["commit"], f["date"], f["versions"], url])
+                for f in mine[:100]:
+                    spot = clean(f["file"]) + (f":{f['line']}" if f.get("line") else "")
+                    lines.append(f"| {f['control']} | [{spot}]({f['link']}) | {clean(f['rule'])} | {clean(f['detail'])} | {f['commit'][:7]} {f['date']} |")
                 if len(mine) > 100:
-                    lines.append(f"\n{len(mine) - 100} more in `baseline.csv`.")
+                    lines.append(f"\n{len(mine) - 100} more in `{g}.json`.")
         body = "\n".join(lines) + "\n"
-        with open("report.md", "w") as fh:
-            fh.write(body)
-        with open("baseline.csv", "w", newline="", encoding="utf-8-sig", errors="replace") as fh:
-            out = csv.writer(fh)
-            out.writerow("gate control name where file line rule detail live first_commit first_date versions link".split())
-            out.writerows([[re.sub(r"^([=+\-@])", r"'\1", str(v)) for v in row] for row in rows])
         with open(E("GITHUB_STEP_SUMMARY", os.devnull), "a") as fh:   # GitHub drops a summary over 1 MiB
-            fh.write(body if len(body.encode()) < 1_000_000 else body.encode()[:900_000].decode("utf-8", "ignore").rsplit("\n", 1)[0] + "\n\nCut here. The full list is in `baseline.csv`.\n")
+            fh.write(body if len(body.encode()) < 1_000_000 else body.encode()[:900_000].decode("utf-8", "ignore").rsplit("\n", 1)[0] + "\n\nCut here. The full list is in the JSON files.\n")
         print(body)
         for g, t in gaps:
             print(f"::warning title=#{g} not covered::{t}")
@@ -1162,14 +1162,7 @@ jobs:
         with:
           pattern: baseline-*
           path: results
-      - name: "Write the report"
+      - name: "Write the run summary"
         env:
           PICKED: ${{ needs.plan.outputs.gates }}
         run: python3 <(printf '%s' "$BASELINE_PY") report
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: always()
-        with:
-          name: security-baseline-report
-          path: |
-            report.md
-            baseline.csv
