@@ -1,0 +1,1175 @@
+# Security baseline scan: the tools of the five gate pages, on all code and all history.
+#   #301 Secrets: Gitleaks, TruffleHog   #303 SAST: Semgrep   #221 SCA, #211 Container Scanning, #205 IaC Security: Trivy
+# Starts by hand only. Findings do not fail the run (existing findings go to a fix plan); a scan that breaks does.
+# Other repositories call this file with security-baseline-caller.yaml. It needs no other file, so a copy works too.
+# Built by scripts/build.py from toolbox/src. Do not edit the env block by hand.
+name: Security baseline scan
+run-name: "Security baseline scan: ${{ inputs.gates }}"
+
+on:
+  workflow_dispatch:
+    inputs:
+      gates:
+        description: "all, or one or more of: 301 secrets, 303 sast, 221 sca, 211 container, 205 iac (example: 301,221)"
+        type: string
+        default: all
+  workflow_call:
+    inputs:
+      gates:
+        description: "all, or one or more of: 301, 303, 221, 211, 205 (example: 301,221)"
+        type: string
+        default: all
+
+permissions:
+  contents: read
+
+env:
+  GITLEAKS_IMAGE: ghcr.io/gitleaks/gitleaks@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f # v8.30.1
+  TRUFFLEHOG_IMAGE: ghcr.io/trufflesecurity/trufflehog@sha256:52e67fef4d054ecff5c2ce4b4ae376626d1ef54aa0898b53cac19c25e92e14db # 3.97.9
+  SEMGREP_VERSION: 1.190.0
+  SEMGREP_PACKS: default owasp-top-ten cwe-top-25 security-audit command-injection sql-injection xss findsecbugs security-code-scan expressjs
+  TRIVY_VERSION: v0.77.0
+  BASELINE_PY: |
+    """Security baseline scan: run the gate tools (#301 #303 #221 #211 #205) on all code and all history.
+    Embedded in security-baseline-scan.yaml by scripts/build.py. Edit it here, then run build.py.
+    usage: baseline.py plan | fetch | secrets | sast | sca | container | iac | report"""
+    import collections, csv, datetime, glob, hashlib, json, os, re, shutil, subprocess, sys, urllib.parse, urllib.request
+
+    E = os.environ.get
+    TMP = E("RUNNER_TEMP", "/tmp") + "/baseline"
+    REPO, NOW, PAST, RAW, OUT = f"{TMP}/repo.git", f"{TMP}/tree/now", f"{TMP}/tree/past", f"{TMP}/raw", f"{TMP}/out"
+    GATES = {
+        "301": ("Secrets", ["secrets", "secret"], {"C-01": "Cloud credential (AWS, Azure)", "C-02": "GitHub PAT or npm token", "C-03": "Private key"}),
+        "303": ("SAST", ["sast"], {"C-01": "OS command injection (CWE-78)", "C-02": "Path traversal (CWE-22)",
+                                   "C-03": "SQL injection (CWE-89)", "C-04": "Cross-site scripting (CWE-79)"}),
+        "221": ("SCA", ["sca"], {"C-01": "Dependency has a CVE in CISA KEV", "C-02": "Restrictive license", "C-03": "SBOM"}),
+        "211": ("Container Scanning", ["container", "containers"], {"C-01": "Image has a CVE in CISA KEV", "C-02": "Image runs as root"}),
+        "205": ("IaC Security", ["iac"], {"I-01": 'IAM policy grants "*" on "*"', "I-02": "SSH or RDP open to the internet",
+                                          "I-03": "Pod breaks Pod Security Standards Baseline", "I-04": "cluster-admin binding or wildcard RBAC"}),
+    }
+    KEV_URLS = ["https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json",
+                "https://raw.githubusercontent.com/cisagov/kev-data/main/known_exploited_vulnerabilities.json"]
+
+
+    # ---------- helpers
+    def run(*cmd, ok=(0,), quiet=False, **kw):
+        p = subprocess.run([str(c) for c in cmd], **kw)
+        if p.returncode not in ok:
+            raise SystemExit(f"::error::{cmd[0]} {cmd[1] if len(cmd) > 1 else ''} stopped with exit code {p.returncode}")
+        return p
+
+
+    def git(*args):
+        return run("git", "-C", REPO, *args, stdout=subprocess.PIPE).stdout
+
+
+    def text(b):
+        return b.decode("utf-8", "surrogateescape")
+
+
+    def clean(s):   # file names and scanner messages come from the repo: keep them out of Markdown and workflow commands
+        return re.sub(r"[\x00-\x1f\x7f`|<>\[\]]", " ", str(s).encode("utf-8", "replace").decode())[:300]
+
+
+    def output(name, value):
+        with open(E("GITHUB_OUTPUT", os.devnull), "a") as fh:
+            fh.write(f"{name}={value}\n")
+
+
+    def tokens(args):   # NUL separated git output, read as a stream: a large repo prints gigabytes here
+        p = subprocess.Popen(["git", "-C", REPO, *args], stdout=subprocess.PIPE)
+        rest = b""
+        while chunk := p.stdout.read(1 << 20):
+            *parts, rest = (rest + chunk).split(b"\0")
+            yield from parts
+        if rest:
+            yield rest
+        if p.wait():
+            raise SystemExit("::error::git log failed")
+
+
+    class Blobs:   # one git process for all file reads
+        def __init__(self):
+            self.p = subprocess.Popen(["git", "-C", REPO, "cat-file", "--batch"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+
+        def read(self, blob):
+            self.p.stdin.write(blob.encode() + b"\n")
+            self.p.stdin.flush()
+            head = self.p.stdout.readline().split()
+            if head[-1] == b"missing":
+                return b""
+            data = self.p.stdout.read(int(head[2]))
+            self.p.stdout.read(1)
+            return data
+
+
+    def head_files():   # {path: blob} of the commit the run was started on
+        files = {}
+        for row in git("ls-tree", "-r", "-z", "--full-tree", "refs/baseline/head").split(b"\0"):
+            if row:
+                meta, path = row.split(b"\t", 1)
+                mode, kind, blob = meta.decode().split()
+                if kind == "blob" and mode != "120000":
+                    files[text(path)] = blob
+        return files
+
+
+    def history(want):   # {(path, blob): (commit, date)}, oldest first: every version of every wanted file on every ref
+        seen, commit, meta = {}, None, None
+        for tok in tokens(["log", "--all", "--reverse", "-m", "--raw", "-z", "--no-abbrev", "--no-renames", "--format=%x01%H %cs"]):
+            tok = tok.lstrip(b"\n")
+            if tok.startswith(b"\x01"):
+                commit, meta = tuple(tok[1:].decode().split()[:2]), None
+            elif meta is None and tok.startswith(b":"):
+                meta = tok.decode().split()
+            elif meta:
+                path = text(tok)
+                if meta[1].startswith("100") and want(path):
+                    seen.setdefault((path, meta[3]), commit)
+                meta = None
+        return seen
+
+
+    def put(root, path, data):
+        parts = path.split("/")
+        if path.startswith("/") or any(p in ("", ".", "..", ".git") for p in parts):
+            return
+        os.makedirs(os.path.join(root, *parts[:-1]), exist_ok=True)
+        with open(os.path.join(root, path), "wb") as fh:
+            fh.write(data)
+
+
+    def checkout_now():
+        shutil.rmtree(f"{TMP}/tree", ignore_errors=True)
+        git("worktree", "prune")
+        git("worktree", "add", "--quiet", "--detach", NOW, "refs/baseline/head")
+        os.remove(f"{NOW}/.git")
+        os.makedirs(PAST, exist_ok=True)
+
+
+    def past_files(want, keep=lambda path, data: True, limit=1_000_000):
+        """Write each file version that is not in the current code to PAST/<n>/<path>. Returns {n: info} and the index."""
+        index, now, blobs, info = history(want), head_files(), Blobs(), {}
+        for (path, blob), (commit, date) in index.items():
+            if now.get(path) == blob:
+                continue
+            data = blobs.read(blob)
+            if len(data) <= limit and keep(path, data):
+                n = str(len(info) + 1)
+                put(f"{PAST}/{n}", path, data)
+                info[n] = {"commit": commit, "date": date}
+        print(f"Current code: {len([p for p in now if want(p)])} files. History only: {len(info)} older file versions.")
+        return info, index, now
+
+
+    def place(target, info, index, now):   # scanner path -> where, repo path, first commit, date
+        target = target.removeprefix(f"{TMP}/tree/").removeprefix("./")
+        if target.startswith("past/"):
+            _, n, path = target.split("/", 2)
+            return dict(where="history", file=path, **info[n])
+        path = target.removeprefix("now/")
+        commit, date = index.get((path, now.get(path)), ("", ""))
+        return {"where": "now", "file": path, "commit": commit, "date": date}
+
+
+    def merge(findings, key):   # one entry per problem: current code wins, the oldest commit and the number of versions stay
+        out = {}
+        for f in findings:
+            k = key(f)
+            old = out.get(k)
+            if not old:
+                out[k] = dict(f, versions=1)
+                continue
+            first = min((x for x in (old, f) if x["date"]), key=lambda x: x["date"], default=old)
+            keep = f if (f["where"] == "now" and old["where"] != "now") else old
+            rules = sorted(set(old["rule"].split(", ")) | set(f["rule"].split(", ")))
+            out[k] = dict(keep, commit=first["commit"], date=first["date"], versions=old["versions"] + 1, rule=", ".join(rules))
+        return list(out.values())
+
+
+    def save(gate, findings, gaps, scope):
+        os.makedirs(OUT, exist_ok=True)
+        findings.sort(key=lambda f: (f["where"] != "now", f["control"], not f.get("live"), f["file"], f.get("line", 0)))
+        with open(f"{OUT}/{gate}.json", "w") as fh:
+            json.dump({"gate": gate, "scope": scope, "gaps": gaps, "findings": findings}, fh, indent=1)
+        n = sum(f["where"] == "now" for f in findings)
+        print(f"#{gate} {GATES[gate][0]}: {n} in current code, {len(findings) - n} in history only, {len(gaps)} gap(s)")
+
+
+    def gap(controls, message):
+        return {"controls": controls, "text": clean(message)}
+
+
+    def some(items, n=5):
+        items = sorted(items)
+        return ", ".join(items[:n]) + (f" and {len(items) - n} more" if len(items) > n else "")
+
+
+    def load_kev():
+        for url in KEV_URLS:
+            try:
+                req = urllib.request.Request(url, headers={"User-Agent": "security-baseline-scan"})
+                items = json.load(urllib.request.urlopen(req, timeout=60))["vulnerabilities"]
+                if len(items) > 1000:
+                    print(f"CISA KEV list: {len(items)} CVEs")
+                    return {i["cveID"]: i for i in items}
+            except Exception as error:
+                print(f"::warning::CISA KEV list not read from {url}: {clean(error)}")
+        raise SystemExit("::error::no CISA KEV list, so no CVE can be checked")
+
+
+    def kev_hits(report, kev):
+        for r in report.get("Results") or []:
+            for v in r.get("Vulnerabilities") or []:
+                cve = next((i for i in [v["VulnerabilityID"], *(v.get("VendorIDs") or [])] if i in kev), None)
+                if cve:
+                    yield r["Target"], v, cve, {
+                        "control": "C-01", "rule": cve, "detail": f"{v['PkgName']} {v.get('InstalledVersion', '')}, fixed in {v.get('FixedVersion') or 'no fix listed'}, "
+                        f"in KEV since {kev[cve]['dateAdded']}, ransomware use: {kev[cve]['knownRansomwareCampaignUse']}"}
+
+
+    def trivy(kind, target, name, *extra):
+        run("trivy", kind, "--quiet", "--timeout", "5h", "--format", "json", "--output", f"{RAW}/{name}.json", *extra, target, cwd=f"{TMP}/tree")
+        with open(f"{RAW}/{name}.json") as fh:
+            return json.load(fh)
+
+
+    # ---------- plan and fetch
+    def plan():
+        if E("GITHUB_EVENT_NAME") != "workflow_dispatch":
+            raise SystemExit("::error::This scan starts by hand only (workflow_dispatch). Remove the other triggers from the calling workflow.")
+        names = {alias: g for g, (_, aliases, _) in GATES.items() for alias in [g, *aliases]}
+        asked = [w for w in re.split(r"[\s,;]+", (E("GATES") or "all").lower().replace("#", "")) if w]
+        unknown = [w for w in asked if w not in names and w != "all"]
+        if unknown or not asked:
+            raise SystemExit(f"::error::Unknown gate: {clean(', '.join(unknown)) or '(empty)'}. Use all, or one or more of: "
+                             + ", ".join(f"{g} ({a[0]})" for g, (_, a, _) in GATES.items()))
+        picked = list(GATES) if "all" in asked else [g for g in GATES if g in {names[w] for w in asked}]
+        print("Gates to run: " + ", ".join(f"#{g} {GATES[g][0]}" for g in picked))
+        output("gates", json.dumps(picked))
+        output("matrix", json.dumps([{"gate": g, "title": GATES[g][0], "run": GATES[g][1][0]} for g in picked]))
+
+
+    def fetch():   # actions/checkout leaves out pull request commits, so a secret in a deleted PR branch would be missed
+        shutil.rmtree(TMP, ignore_errors=True)
+        for d in (RAW, OUT):
+            os.makedirs(d)
+        run("git", "init", "--quiet", "--bare", REPO)
+        env = dict(os.environ, GIT_TERMINAL_PROMPT="0")
+        if E("TOKEN"):
+            import base64
+            login = base64.b64encode(f"x-access-token:{E('TOKEN')}".encode()).decode()
+            env.update(GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="http.extraheader", GIT_CONFIG_VALUE_0=f"AUTHORIZATION: basic {login}")
+        run("git", "-C", REPO, "fetch", "--quiet", "--no-auto-gc", E("REPO_URL"), "+refs/heads/*:refs/heads/*", "+refs/tags/*:refs/tags/*",
+            "+refs/pull/*/head:refs/heads/__pull/*", env=env)
+        git("update-ref", "refs/baseline/head", E("GITHUB_SHA"))
+        refs = text(git("for-each-ref", "--format=%(refname)")).split("\n")
+        count = {"commits": int(git("rev-list", "--all", "--count")), "tags": sum(r.startswith("refs/tags/") for r in refs),
+                 "pull requests": sum(r.startswith("refs/heads/__pull/") for r in refs)}
+        count["branches"] = sum(r.startswith("refs/heads/") for r in refs) - count["pull requests"]
+        with open(f"{TMP}/scope.json", "w") as fh:
+            json.dump(count, fh)
+        print("History: " + ", ".join(f"{v} {k}" for k, v in count.items()))
+
+
+    def scope():
+        with open(f"{TMP}/scope.json") as fh:
+            return json.load(fh)
+
+
+    # ---------- #301 Secrets: Gitleaks and TruffleHog
+    def secrets():
+        with open(f"{RAW}/gitleaks.toml", "w") as fh:
+            fh.write(E("GITLEAKS_TOML"))
+        docker = ["docker", "run", "--rm", "-v", f"{REPO}:/repo:ro", "-v", f"{RAW}:/raw", "-e", "GIT_CONFIG_COUNT=1",
+                  "-e", "GIT_CONFIG_KEY_0=safe.directory", "-e", "GIT_CONFIG_VALUE_0=*"]
+        # first-parent: also reads what a merge commit itself adds, which git log leaves out by default
+        run(*docker, E("GITLEAKS_IMAGE"), "git", "--config", "/raw/gitleaks.toml", "--ignore-gitleaks-allow", "--no-banner", "--exit-code", "183",
+            "--log-opts=--all --full-history --diff-merges=first-parent", "--report-format", "json", "--report-path", "/raw/gitleaks.json", "/repo", ok=(0, 183))
+        # The online check of a valid private key can hang for good and ignores TruffleHog's own timeout (3.97.9), so keys are found without it
+        with open(f"{RAW}/trufflehog.json", "wb") as fh:
+            for which in (["--include-detectors=AWS,Azure,Github,NpmToken"], ["--include-detectors=PrivateKey", "--no-verification"]):
+                run(*docker, E("TRUFFLEHOG_IMAGE"), "git", "file:///repo", "--bare", *which, "--no-ignore-tag", "--fail", "--fail-on-scan-errors",
+                    "--no-update", "--json", ok=(0, 183), stdout=fh)
+        rules = {"aws-access-token": "C-01", "azure-ad-client-secret": "C-01", "github-pat": "C-02", "npm-access-token": "C-02", "private-key": "C-03"}
+        detectors = [("aws", "C-01"), ("azure", "C-01"), ("github", "C-02"), ("npm", "C-02"), ("privatekey", "C-03")]
+        hits = []
+        with open(f"{RAW}/gitleaks.json") as fh:
+            for r in json.load(fh) or []:
+                hits.append(dict(tool="Gitleaks", rule=r["RuleID"], control=rules[r["RuleID"]], file=r["File"], line=r["StartLine"],
+                                 commit=r["Commit"], date=r["Date"][:10], live=False, value=r["Secret"]))
+        with open(f"{RAW}/trufflehog.json") as fh:
+            for r in (json.loads(row) for row in fh if row.startswith("{")):
+                if "DetectorName" not in r:
+                    continue
+                g, name = r["SourceMetadata"]["Data"]["Git"], r["DetectorName"]
+                control = next(c for p, c in detectors if name.lower().startswith(p))
+                hits.append(dict(tool="TruffleHog", rule=name, control=control, file=g["file"], line=g.get("line", 0),
+                                 commit=g["commit"], date=g["timestamp"][:10], live=r.get("Verified", False), value=r["Raw"]))
+        # one finding per secret value; the value itself never leaves this function
+        def norm(v):
+            return re.sub(r"\s|\\[nr]", "", v)
+        groups = {}
+        for h in sorted(hits, key=lambda h: h["tool"]):   # Gitleaks first
+            k = hashlib.sha256(norm(h["value"]).encode()).digest()
+            if k not in groups:   # same place, other cut of the value (private keys, decoded text)
+                k = next((o for o, g in groups.items() if any(x["control"] == h["control"] and x["commit"] == h["commit"] and x["file"] == h["file"]
+                                                              and abs(x["line"] - h["line"]) <= 1 for x in g)), k)
+            groups.setdefault(k, []).append(h)
+        now, blobs = head_files(), Blobs()
+        current = {p: norm(blobs.read(b).decode("utf-8", "replace")) for p, b in now.items()} if groups else {}
+        findings = []
+        for g in groups.values():
+            g.sort(key=lambda h: h["date"])
+            value = norm(g[0]["value"])
+            here = sorted(p for p, body in current.items() if value and value in body)
+            if not here:   # decoded values are not in the file as text: is the file version that held it still current?
+                here = [h["file"] for h in g if now.get(h["file"]) and
+                        text(git("ls-tree", "-z", h["commit"], "--", h["file"])).split("\t")[0].endswith(now[h["file"]])]
+            tools = sorted({h["tool"] for h in g})
+            files = sorted({h["file"] for h in g} | set(here))
+            first = next((h for h in g if h["file"] in here), g[0]) if here else g[0]
+            live = any(h["live"] for h in g)
+            findings.append({
+                "control": g[0]["control"], "where": "now" if here else "history", "file": here[0] if here else first["file"], "line": first["line"],
+                "commit": first["commit"], "date": first["date"], "rule": ", ".join(sorted({h["rule"] for h in g})), "live": live, "versions": len({h["commit"] for h in g}),
+                "detail": ("LIVE: the provider accepted it. " if live else "") + f"Found by {' and '.join(tools)}" + (", not tested online" if g[0]["control"] == "C-03" else "")
+                          + (f"; also in {some(set(files) - {here[0] if here else first['file']}, 3)}" if len(files) > 1 else "")})
+        for name in ("gitleaks.json", "trufflehog.json"):   # these hold secret values
+            os.remove(f"{RAW}/{name}")
+        save("301", findings, [], scope())
+
+
+    # ---------- #303 SAST: Semgrep
+    LANG = {"python": "py", "javascript": "js jsx mjs cjs", "typescript": "ts tsx mts cts", "java": "java", "kotlin": "kt kts", "scala": "scala", "csharp": "cs",
+            "go": "go", "php": "php", "ruby": "rb", "c": "c h", "cpp": "cc cpp cxx hpp hh hxx", "rust": "rs", "swift": "swift", "apex": "cls",
+            "bash": "sh bash", "PowerShell": "ps1 psm1", "Visual Basic": "vb", "Objective-C": "m mm", "Perl": "pl pm", "Lua": "lua", "Dart": "dart",
+            "Delphi": "pas dpr", "Groovy": "groovy", "SQL": "sql", "Elixir": "ex exs", "Batch": "bat cmd"}
+    EXT = {e: lang for lang, exts in LANG.items() for e in exts.split()}
+    SAME = {"kt": "kotlin", "js": "javascript", "ts": "typescript", "py": "python", "golang": "go", "c#": "csharp", "c++": "cpp", "sh": "bash"}
+    TEMPLATES = {"html", "htm", "vue", "svelte", "ejs", "erb", "jinja", "j2", "jsp", "cshtml", "razor", "twig", "mustache", "hbs", "tf", "yml", "yaml"}
+    CWES = {"78": "C-01", "22": "C-02", "89": "C-03", "79": "C-04"}
+
+
+    def cwes(meta):
+        tags = (meta or {}).get("cwe") or []
+        tags = [tags] if isinstance(tags, str) else tags
+        return {m.group(1) for t in tags for m in [re.match(r"CWE-(\d+)\b", str(t))] if m} & set(CWES)
+
+
+    def ext(path):
+        return path.rsplit(".", 1)[-1].lower() if "." in path.rsplit("/", 1)[-1] else ""
+
+
+    def sast():
+        import yaml
+        loader = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+        rules, covered = {}, collections.defaultdict(set)
+        sources = [(p, None) for p in E("SEMGREP_PACKS").split()] + [("local", E("SEMGREP_RULES"))]
+        for name, body in sources:
+            if body is None:
+                req = urllib.request.Request(f"https://semgrep.dev/c/p/{name}", headers={"User-Agent": "security-baseline-scan"})
+                body = urllib.request.urlopen(req, timeout=120).read()
+            for r in yaml.load(body, loader)["rules"]:
+                hit = cwes(r.get("metadata"))
+                if hit:   # the gate counts these four CWEs only, so no other rule is loaded: a long history scans in a fraction of the time
+                    rules[r["id"]] = r
+                    for lang in r["languages"]:
+                        covered[SAME.get(lang.lower(), lang.lower())] |= {CWES[c] for c in hit}
+        with open(f"{RAW}/rules.yaml", "w") as fh:
+            json.dump({"rules": list(rules.values())}, fh)
+        print(f"Semgrep rules for CWE-78, 22, 89 and 79: {len(rules)}")
+        want = lambda p: (ext(p) in EXT or ext(p) in TEMPLATES) and not p.startswith(".github/")
+        checkout_now()
+        info, index, now = past_files(want)
+        with open(f"{TMP}/tree/.semgrepignore", "w") as fh:   # Semgrep skips tests, build and vendor folders without this file
+            fh.write("node_modules/\n*.min.js\n")
+        run("semgrep", "scan", "--metrics=off", "--disable-version-check", "--no-git-ignore", "--disable-nosem", "--quiet", "--json",
+            "--output", f"{RAW}/semgrep.json", "--config", f"{RAW}/rules.yaml", "--exclude", ".github", ".", cwd=f"{TMP}/tree")
+        with open(f"{RAW}/semgrep.json") as fh:
+            data = json.load(fh)
+        found, marked = [], 0
+        for r in data["results"]:
+            hit, path = cwes(r["extra"].get("metadata")), f"{TMP}/tree/{r['path']}"
+            at = place(r["path"], info, index, now)
+            if r["extra"].get("is_ignored"):
+                marked += at["where"] == "now"
+                continue
+            with open(path, encoding="utf-8", errors="replace") as fh:
+                code = " ".join(" ".join(fh.read().split("\n")[r["start"]["line"] - 1:r["end"]["line"]]).split())
+            for c in hit:
+                found.append(dict(at, control=CWES[c], line=r["start"]["line"], rule=r["check_id"].split(".")[-1], detail=f"CWE-{c}", code=code))
+        current = merge([f for f in found if f["where"] == "now"], lambda f: (f["control"], f["file"], f["line"]))
+        same = collections.defaultdict(list)
+        for f in current:
+            same[f["control"], f["file"], f["code"]].append(f)
+        older = []
+        for f in merge([f for f in found if f["where"] == "history"], lambda f: (f["control"], f["file"], f["code"])):
+            for hit in same.get((f["control"], f["file"], f["code"]), []):   # still there: only the first commit is news
+                if f["date"] and f["date"] <= (hit["date"] or "9"):
+                    hit["commit"], hit["date"] = f["commit"], f["date"]
+                hit["versions"] += f["versions"]
+            if (f["control"], f["file"], f["code"]) not in same:
+                older.append(f)
+        for f in current + older:
+            del f["code"]
+        gaps, files = [], collections.Counter(EXT[ext(p)] for p in {p for p, _ in index} | set(now) if ext(p) in EXT and not p.startswith(".github/"))
+        for lang, n in files.most_common():
+            missing = [c for c in CWES.values() if c not in covered[lang]]
+            if missing:
+                gaps.append(gap(missing, f"{lang}: {n} file(s), Semgrep has no rule for {', '.join(sorted(missing))}"))
+        big = [p for p in now if ext(p) in EXT and os.path.isfile(f"{NOW}/{p}") and os.path.getsize(f"{NOW}/{p}") > 1_000_000]
+        if big:
+            gaps.append(gap(list(CWES.values()), f"Over 1 MB, not scanned: {some(big)}"))
+        done = {p.removeprefix("./") for p in data["paths"]["scanned"]}
+        left = [p for p in now if ext(p) in EXT and covered[EXT[ext(p)]] and not p.startswith(".github/") and p not in big and f"now/{p}" not in done]
+        if left:
+            gaps.append(gap(list(CWES.values()), f"{len(left)} file(s) skipped by Semgrep (node_modules, minified or an ignore file): {some(left)}"))
+        broken = collections.defaultdict(set)
+        for e in data["errors"]:
+            kind = e["type"] if isinstance(e["type"], str) else e["type"][0]
+            if e.get("path", "").removeprefix("./").startswith("now/"):
+                broken[kind].add(e["path"].removeprefix("./")[4:])
+        for kind, paths in broken.items():
+            gaps.append(gap([], f"Semgrep {kind} in {len(paths)} file(s): {some(paths)}"))
+        if marked:
+            gaps.append(gap([], f"{marked} finding(s) in current code carry a nosemgrep mark and are not listed"))
+        save("303", current + older, gaps, dict(scope(), languages=dict(files)))
+
+
+    # ---------- #221 SCA: Trivy
+    LOCK = re.compile(r"(^|/)(package-lock\.json|yarn\.lock|pnpm-lock\.yaml|bun\.lock|requirements\.txt|Pipfile\.lock|poetry\.lock|uv\.lock|Gemfile\.lock|composer\.lock|"
+                      r"Cargo\.lock|go\.mod|pom\.xml|[^/]*gradle\.lockfile|build\.sbt\.lock|packages\.lock\.json|packages\.config|[^/]+\.deps\.json|[^/]*Packages\.props|"
+                      r"conan\.lock|mix\.lock|pubspec\.lock|Podfile\.lock|Package\.resolved|environment\.ya?ml)$")
+    NEEDS = [(r"package\.json", ("package-lock.json", "yarn.lock", "pnpm-lock.yaml", "bun.lock"), rb'"(dev|peer|optional)?[dD]ependencies"\s*:\s*\{\s*"'),
+             (r"[^/]+\.(cs|vb|fs)proj", ("packages.lock.json", "packages.config", "Directory.Packages.props"), rb"<PackageReference"),
+             (r"build\.gradle(\.kts)?", ("gradle.lockfile",), rb"\bdependencies\b"),
+             (r"pyproject\.toml", ("poetry.lock", "uv.lock", "requirements.txt"), rb"dependencies"),
+             (r"Pipfile", ("Pipfile.lock",), b""), (r"Gemfile", ("Gemfile.lock",), b""), (r"composer\.json", ("composer.lock",), rb'"require'),
+             (r"Cargo\.toml", ("Cargo.lock",), rb"dependencies\]"), (r"conanfile\.(txt|py)", ("conan.lock",), b""), (r"vcpkg\.json", (), rb'"dependencies"'),
+             (r"Package\.swift", ("Package.resolved",), rb"\.package\("), (r"Podfile", ("Podfile.lock",), b""), (r"pubspec\.yaml", ("pubspec.lock",), b"")]
+
+
+    def sca():
+        checkout_now()
+        info, index, now = past_files(LOCK.search)
+        kev, found, licenses = load_kev(), [], []
+        reports = [trivy("fs", "now", "trivy-now", "--scanners", "vuln,license")]
+        if info:   # offline: no Maven Central request for each old pom.xml version
+            reports.append(trivy("fs", "past", "trivy-past", "--scanners", "vuln,license", "--offline-scan"))
+        for prefix, report in zip(("now", "past"), reports):
+            for target, v, cve, f in kev_hits(report, kev):
+                found.append(dict(f, **place(f"{prefix}/{target}", info, index, now), key=(cve, v["PkgName"], v.get("InstalledVersion"))))
+            for r in report.get("Results") or []:
+                for lic in r.get("Licenses") or []:
+                    if lic.get("Severity") in ("CRITICAL", "HIGH"):   # Trivy: forbidden or restricted
+                        target = lic.get("FilePath") or r["Target"]
+                        if not os.path.exists(f"{TMP}/tree/{prefix}/{target}"):
+                            target = r["Target"]
+                        if not os.path.exists(f"{TMP}/tree/{prefix}/{target}") and prefix == "past":
+                            continue
+                        licenses.append(dict(place(f"{prefix}/{target}", info, index, now), control="C-02", rule=lic["Name"],
+                                             detail=f"{lic.get('PkgName') or target}, category {lic.get('Category', '-')}", key=(lic["Name"], lic.get("PkgName"))))
+        findings = merge(found + licenses, lambda f: (f["control"], f["file"], f["key"]))
+        for f in findings:
+            del f["key"]
+        run("trivy", "fs", "--quiet", "--timeout", "5h", "--format", "cyclonedx", "--output", f"{OUT}/sbom.cdx.json", "now", cwd=f"{TMP}/tree")
+        with open(f"{OUT}/sbom.cdx.json") as fh:
+            parts = [c for c in json.load(fh).get("components") or [] if c.get("type") == "library"]
+        gaps, names = [], set(now)
+        for pattern, locks, uses in NEEDS:
+            bare = []
+            for p in now:
+                folder, _, name = p.rpartition("/")
+                if not re.fullmatch(pattern, name) or "node_modules/" in p:
+                    continue
+                with open(f"{NOW}/{p}", "rb") as fh:
+                    if not re.search(uses, fh.read()):
+                        continue
+                parents = [folder] + [folder.rsplit("/", i)[0] for i in range(1, folder.count("/") + 1)] + [""]
+                if not any((f"{d}/{lock}" if d else lock) in names for d in parents for lock in locks):
+                    bare.append(p)
+            if bare:
+                gaps.append(gap(["C-01", "C-02", "C-03"], f"No lockfile, so Trivy cannot read the versions: {some(bare)}"))
+        loose = []
+        for p in now:
+            if p.rsplit("/", 1)[-1] == "requirements.txt":
+                with open(f"{NOW}/{p}", errors="replace") as fh:
+                    if any(re.match(r"\s*[A-Za-z]", row) and "==" not in row for row in fh):
+                        loose.append(p)
+        if loose:
+            gaps.append(gap(["C-01", "C-02"], f"Packages without an exact version (==) are skipped: {some(loose)}"))
+        binaries = [p for p in now if re.search(r"\.(jar|war|dll|so|a|lib|dylib|whl|nupkg)$", p)]
+        if binaries:
+            gaps.append(gap(["C-01", "C-02"], f"{len(binaries)} library file(s) committed as binaries, not checked: {some(binaries, 3)}"))
+        save("221", findings, gaps, dict(scope(), sbom=len(parts)))
+
+
+    # ---------- #211 Container Scanning: Trivy
+    DOCKERFILE = re.compile(r"(^|/)(Dockerfile[^/]*|[^/]+\.[Dd]ockerfile|Containerfile)$")
+
+
+    def base_images(body):
+        args, stages, images = {}, set(), set()
+        for row in re.sub(r"\\\r?\n", " ", body).splitlines():
+            if m := re.match(r"\s*ARG\s+(\w+)=(\S+)", row, re.I):
+                args.setdefault(m[1], m[2].strip("\"'"))
+            elif m := re.match(r"\s*FROM\s+(?:--\S+\s+)*(\S+)(?:\s+AS\s+(\S+))?", row, re.I):
+                image = re.sub(r"\$\{?(\w+)(?::?-([^}]*))?\}?", lambda v: args.get(v[1]) or v[2] or "$", m[1])
+                image = m[1] if "$" in image else image   # a build argument without a default: name it as written
+                if image.lower() not in stages and image != "scratch":
+                    images.add(image)
+                if m[2]:
+                    stages.add(m[2].lower())
+        return images
+
+
+    def container():
+        checkout_now()
+        info, index, now = past_files(DOCKERFILE.search)
+        kev, found, gaps, users, built = load_kev(), [], [], collections.defaultdict(list), 0
+        config = trivy("config", ".", "trivy-config", "--misconfig-scanners", "dockerfile")
+        for r in config.get("Results") or []:
+            for m in r.get("Misconfigurations") or []:
+                if m["Status"] == "FAIL" and re.search(r"DS-?0*2$", m["ID"]):
+                    line = (m.get("CauseMetadata") or {}).get("StartLine") or 1
+                    found.append(dict(place(r["Target"], info, index, now), control="C-02", rule=m["ID"], line=line, detail=m["Message"], key="root"))
+
+        def scan(image, at, name, *extra):
+            report = trivy("image", image, name, "--scanners", "vuln", *extra)
+            for _, v, cve, f in kev_hits(report, kev):
+                where = v.get("PkgPath") or ""
+                found.append(dict(f, **at, key=(cve, v["PkgName"], v.get("InstalledVersion"), where),
+                                  detail=f"{f['detail']}{', ' + where if where else ''} ({'built image' if name.startswith('built') else image})"))
+
+        for i, path in enumerate(sorted(p for p in now if DOCKERFILE.search(p) and "node_modules/" not in p)):
+            at, tag = place(f"now/{path}", info, index, now), f"baseline-scan:{E('GITHUB_SHA', 'x')[:12]}-{i}"
+            with open(f"{NOW}/{path}", errors="replace") as fh:
+                bases = base_images(fh.read())
+            ok = False
+            for context in dict.fromkeys([NOW, os.path.dirname(f"{NOW}/{path}")]):
+                print(f"::group::docker build {clean(path)}", flush=True)
+                try:
+                    ok = subprocess.run(["docker", "build", "-t", tag, "-f", f"{NOW}/{path}", context], timeout=3600).returncode == 0
+                except subprocess.TimeoutExpired:
+                    pass
+                print("::endgroup::", flush=True)
+                if ok:
+                    break
+            if ok:
+                scan(tag, at, f"built-{i}")
+                subprocess.run(["docker", "image", "rm", "-f", tag], stdout=subprocess.DEVNULL)
+                built += 1
+            else:
+                gaps.append(gap(["C-01"], f"{path} did not build, so only its base image is scanned"))
+                for image in bases:
+                    users[image].append(at)
+            for image in bases if ok else ():
+                users.setdefault(image, [])   # already scanned as part of the built image
+        for n in info:
+            for p in glob.glob(f"{PAST}/{n}/**", recursive=True, include_hidden=True):
+                if os.path.isfile(p):
+                    with open(p, errors="replace") as fh:
+                        at = place(p, info, index, now)
+                        for image in base_images(fh.read()):
+                            if image not in users or users[image]:
+                                users[image].append(at)
+        pulled, failed = 0, []
+        for i, (image, places) in enumerate(users.items()):
+            if not places:
+                continue
+            try:
+                if "$" in image or image.startswith("-"):
+                    raise SystemExit
+                scan(image, min(places, key=lambda a: a["where"] != "now"), f"base-{i}", "--image-src", "remote")
+                pulled += 1
+            except SystemExit:
+                failed.append(image)
+        if failed:
+            gaps.append(gap(["C-01"], f"Base image(s) not scanned (private, deleted, Windows or set by a build argument): {some(failed)}"))
+        if info:
+            gaps.append(gap(["C-01"], f"{len(info)} older Dockerfile version(s) are not built: only their base images are scanned"))
+        findings = merge(found, lambda f: (f["control"], f["file"], f["key"]))
+        for f in findings:
+            del f["key"]
+        save("211", findings, gaps, dict(scope(), images_built=built, base_images=pulled))
+
+
+    # ---------- #205 IaC Security: Trivy
+    IDS = {"I-01": ["GATE1"], "I-02": ["AWS107", "AWS105"], "I-03": ["KSV17", "KSV103", "KSV9", "KSV10", "KSV8", "KSV23", "KSV22"], "I-04": ["KSV111", "KSV44"]}
+    TF = re.compile(r"\.(tf|tf\.json|tfvars)$")
+
+
+    def iac():
+        checkout_now()
+        os.makedirs(f"{RAW}/checks", exist_ok=True)
+        with open(f"{RAW}/checks/gate_iam_admin.rego", "w") as fh:
+            fh.write(E("IAM_REGO"))
+        shutil.rmtree(f"{NOW}/.github", ignore_errors=True)
+        skip = lambda p: p.startswith(".github/") or "node_modules/" in p
+        single = lambda p: not skip(p) and re.search(r"\.(ya?ml|json|template)$", p) and not p.endswith(".tf.json")
+        marks = re.compile(rb"apiVersion|AWSTemplateFormatVersion|\"?Resources\"?\s*:")
+        info, index, now = past_files(single, lambda p, data: marks.search(data))
+        # Terraform folders and Helm charts only make sense as a whole: rebuild each version of the folder
+        index.update(everything := history(lambda p: not skip(p)))
+        charts = {p.rpartition("/")[0] for p, _ in everything if p.rsplit("/", 1)[-1] == "Chart.yaml"}
+        tops, blobs, seen = {}, Blobs(), set()
+        for (path, _), (commit, date) in everything.items():
+            folder = path.rpartition("/")[0]
+            chart = next((c for c in sorted(charts, key=len) if folder == c or folder.startswith(c + "/") or c == ""), None)
+            if chart is not None or TF.search(path):
+                tops.setdefault((commit, folder if chart is None else chart, chart is not None), date)
+        for (commit, folder, chart), date in tops.items():
+            rows = git("ls-tree", "-z", *(["-r"] if chart else []), "--full-tree", commit, *(["--", folder + "/"] if folder else [])).split(b"\0")
+            files = []
+            for row in filter(None, rows):
+                meta, path = row.split(b"\t", 1)
+                mode, kind, blob = meta.decode().split()
+                if kind == "blob" and mode != "120000" and (chart or TF.search(text(path))):
+                    files.append((text(path), blob))
+            if not files or all(now.get(p) == b for p, b in files) or (version := (folder, tuple(files))) in seen:
+                continue
+            seen.add(version)
+            n = str(len(info) + 1)
+            info[n] = {"commit": commit, "date": date}
+            for path, blob in files:
+                put(f"{PAST}/{n}", path, blobs.read(blob))
+        print(f"Older Terraform folder and Helm chart versions: {len(seen)}")
+        found, other = [], 0
+        reports = [trivy("config", d, f"trivy-{d}", "--misconfig-scanners", "terraform,cloudformation,kubernetes,helm", "--config-check", f"{RAW}/checks",
+                         "--check-namespaces", "user") for d in (["now", "past"] if info else ["now"])]
+        for prefix, report in zip(("now", "past"), reports):
+            for r in report.get("Results") or []:
+                for m in r.get("Misconfigurations") or []:
+                    name = re.sub(r"^AVD-|-", "", m["ID"])
+                    name = re.sub(r"(?<=[A-Z])0+(?=\d)", "", name)
+                    control = next((c for c, ids in IDS.items() if name in ids), None)
+                    if m["Status"] != "FAIL" or not control:
+                        other += m["Status"] == "FAIL" and prefix == "now"
+                        continue
+                    cause = m.get("CauseMetadata") or {}
+                    found.append(dict(place(f"{prefix}/{r['Target']}", info, index, now), control=control, rule=m["ID"], line=cause.get("StartLine", 0),
+                                      detail=m["Message"] + (f" ({cause['Resource']})" if cause.get("Resource") else "")))
+        findings = merge(found, lambda f: (f["control"], f["file"], f["rule"], f["detail"]))
+        gaps = []
+        bicep = [p for p in now if p.endswith(".bicep")]
+        if bicep:
+            gaps.append(gap(list(IDS), f"Bicep is not scanned: {some(bicep)}"))
+        save("205", findings, gaps, dict(scope(), other_trivy_findings=other))
+
+
+    # ---------- report
+    def report():
+        picked, base = json.loads(E("PICKED")), f"{E('GITHUB_SERVER_URL')}/{E('GITHUB_REPOSITORY')}"
+        data, broken = {}, []
+        for g in picked:
+            files = glob.glob(f"{E('RESULTS', 'results')}/**/{g}.json", recursive=True)
+            if files:
+                with open(files[0]) as fh:
+                    data[g] = json.load(fh)
+            else:
+                broken.append(g)
+        lines, rows = [f"# Security baseline scan: {clean(E('GITHUB_REPOSITORY'))}", ""], []
+        if data:
+            s = next(iter(data.values()))["scope"]
+            lines += [f"Scanned: {s['commits']} commits on {s['branches']} branches, {s['tags']} tags and {s['pull requests']} pull requests. "
+                      f"\"In code now\" means commit `{E('GITHUB_SHA', '')[:7]}`. \"History only\" means an older version, another branch or a pull request.", ""]
+        lines += ["| Gate | Control | In code now | History only | Result |", "|---|---|---|---|---|"]
+        for g in picked:
+            title, _, controls = GATES[g]
+            for c, name in controls.items():
+                label = f"| #{g} {title} | {c} {name} |"
+                if g in broken:
+                    lines.append(f"{label} - | - | **ERROR**, see the job log |")
+                    continue
+                mine = [f for f in data[g]["findings"] if f["control"] == c]
+                n = sum(f["where"] == "now" for f in mine)
+                part = any(c in x["controls"] for x in data[g]["gaps"])
+                if (g, c) == ("221", "C-03"):
+                    sbom = data[g]["scope"]["sbom"]
+                    lines.append(f"{label} {sbom} packages | - | {'SBOM written' if sbom else 'No package found'}{', incomplete' if part else ''} |")
+                    continue
+                live = sum(bool(f.get("live")) for f in mine)
+                result = f"**{len(mine)} found**" + (f", {live} LIVE" if live else "") if mine else "None found"
+                lines.append(f"{label} {n} | {len(mine) - n} | {result}{', incomplete' if part else ''} |")
+        gaps = [(g, x["text"]) for g in data for x in data[g]["gaps"]]
+        if gaps:
+            lines += ["", "## Not covered", "No finding here does not mean no problem.", ""] + [f"- #{g}: {t}" for g, t in gaps]
+        for g, d in data.items():
+            for where, name in (("now", "in code now"), ("history", "history only")):
+                mine = [f for f in d["findings"] if f["where"] == where]
+                if mine:
+                    lines += ["", f"## #{g} {GATES[g][0]}, {name}: {len(mine)}", "", "| Control | Where | Rule | Detail | First commit |", "|---|---|---|---|---|"]
+                for i, f in enumerate(mine):
+                    line = f.get("line") or 0
+                    spot = clean(f["file"]) + (f":{line}" if line else "")
+                    sha = E("GITHUB_SHA") if where == "now" else f["commit"]
+                    url = f"{base}/blob/{sha}/{urllib.parse.quote(f['file'].encode('utf-8', 'surrogateescape'))}" + (f"#L{line}" if line and g != "301" else "")
+                    if i < 100:
+                        lines.append(f"| {f['control']} | [{spot}]({url}) | {clean(f['rule'])} | {clean(f['detail'])} | {f['commit'][:7]} {f['date']} |")
+                    rows.append([f"#{g}", f["control"], GATES[g][2][f["control"]], where, f["file"], line or "", f["rule"], f["detail"],
+                                 "yes" if f.get("live") else "", f["commit"], f["date"], f["versions"], url])
+                if len(mine) > 100:
+                    lines.append(f"\n{len(mine) - 100} more in `baseline.csv`.")
+        body = "\n".join(lines) + "\n"
+        with open("report.md", "w") as fh:
+            fh.write(body)
+        with open("baseline.csv", "w", newline="", encoding="utf-8-sig", errors="replace") as fh:
+            out = csv.writer(fh)
+            out.writerow("gate control name where file line rule detail live first_commit first_date versions link".split())
+            out.writerows([[re.sub(r"^([=+\-@])", r"'\1", str(v)) for v in row] for row in rows])
+        with open(E("GITHUB_STEP_SUMMARY", os.devnull), "a") as fh:   # GitHub drops a summary over 1 MiB
+            fh.write(body if len(body.encode()) < 1_000_000 else body.encode()[:900_000].decode("utf-8", "ignore").rsplit("\n", 1)[0] + "\n\nCut here. The full list is in `baseline.csv`.\n")
+        print(body)
+        for g, t in gaps:
+            print(f"::warning title=#{g} not covered::{t}")
+        if broken:
+            raise SystemExit("::error::No result from " + ", ".join(f"#{g}" for g in broken))
+
+
+    if __name__ == "__main__":
+        sys.stdout.reconfigure(errors="replace", line_buffering=True)
+        {f.__name__: f for f in (plan, fetch, secrets, sast, sca, container, iac, report)}[sys.argv[1]]()
+  GITLEAKS_TOML: |
+    title = "#301 Secrets gate: C-01 to C-03"
+
+    [[rules]]
+    id = "aws-access-token"
+    description = "C-01 AWS access key ID"
+    regex = '''\b((?:A3T[A-Z0-9]|AKIA|ASIA|ABIA|ACCA)[A-Z2-7]{16})\b'''
+    keywords = ["a3t", "akia", "asia", "abia", "acca"]
+
+    [[rules]]
+    id = "azure-ad-client-secret"
+    description = "C-01 Azure client app secret"
+    regex = '''(?:^|[\\'"\x60\s>=:(,)])([a-zA-Z0-9_~.]{3}\dQ~[a-zA-Z0-9_~.-]{31,34})(?:$|[\\'"\x60\s<),])'''
+    keywords = ["q~"]
+
+    [[rules]]
+    id = "github-pat"
+    description = "C-02 GitHub PAT (classic)"
+    regex = '''ghp_[0-9a-zA-Z]{36}'''
+    keywords = ["ghp_"]
+
+    [[rules]]
+    id = "npm-access-token"
+    description = "C-02 npm access token"
+    regex = '''(?i)\b(npm_[a-z0-9]{36})(?:[\x60'"\s;]|\\[nr]|$)'''
+    entropy = 2
+    keywords = ["npm_"]
+
+    [[rules]]
+    id = "private-key"
+    description = "C-03 Private cryptographic key"
+    regex = '''(?i)-----BEGIN[ A-Z0-9_-]{0,100}PRIVATE KEY(?: BLOCK)?-----[\s\S-]{64,}?KEY(?: BLOCK)?-----'''
+    keywords = ["-----begin"]
+  SEMGREP_RULES: |
+    # Local Semgrep rules for the #303 SAST gate (mock-up).
+    # Added 2026-12-17: the registry packs p/javascript and p/owasp-top-ten missed web/server.js
+    # exec("ping -c 1 " + req.query.host) in run 49975395077.
+    rules:
+      - id: express-request-to-child-process
+        mode: taint
+        languages: [javascript, typescript]
+        severity: ERROR
+        message: >-
+          Request data reaches a child_process command. An attacker can run OS commands (C-01, CWE-78).
+          Pass arguments as an array to execFile or spawn without a shell, and validate them.
+        metadata:
+          cwe:
+            - "CWE-78: Improper Neutralization of Special Elements used in an OS Command ('OS Command Injection')"
+          category: security
+        pattern-sources:
+          - pattern: $REQ.query
+          - pattern: $REQ.body
+          - pattern: $REQ.params
+          - pattern: $REQ.headers
+        pattern-sinks:
+          # exec imported by name: const { exec } = require("child_process")
+          - patterns:
+              - pattern-either:
+                  - pattern: exec($CMD, ...)
+                  - pattern: execSync($CMD, ...)
+              - focus-metavariable: $CMD
+          # exec called on the module object: child_process.exec(...); the name check keeps RegExp.exec out
+          - patterns:
+              - pattern-either:
+                  - pattern: $CP.exec($CMD, ...)
+                  - pattern: $CP.execSync($CMD, ...)
+              - metavariable-regex:
+                  metavariable: $CP
+                  regex: ^(child_process|childProcess|cp)$
+              - focus-metavariable: $CMD
+
+      # Languages the public packs leave out for these four CWEs: C, C++, Rust, Swift, and the C# gaps.
+      - id: c-command-from-variable
+        languages: [c, cpp]
+        severity: ERROR
+        message: A command that is not a fixed string goes to the shell. Use execv or posix_spawn with a fixed program and an argument list.
+        metadata: {cwe: ["CWE-78: OS Command Injection"]}
+        patterns:
+          - pattern-either:
+              - pattern: system($CMD)
+              - pattern: std::system($CMD)
+              - pattern: popen($CMD, ...)
+              - pattern: _popen($CMD, ...)
+              - pattern: _wsystem($CMD)
+              - pattern: _wpopen($CMD, ...)
+          - pattern-not: $F("...")
+          - pattern-not: $F("...", ...)
+          - pattern-not: $F(L"...")
+      - id: c-sql-built-as-string
+        mode: taint
+        languages: [c, cpp]
+        severity: ERROR
+        message: A SQL query is built as a string. Use a prepared statement with bound values.
+        metadata: {cwe: ["CWE-89: SQL Injection"]}
+        pattern-sources:
+          - patterns:
+              - pattern-either:
+                  - pattern: sprintf($Q, $FMT, $A, ...)
+                  - pattern: strcat($Q, $A)
+                  - pattern: strncat($Q, $A, ...)
+              - pattern-not: strcat($Q, "...")
+              - pattern-not: strncat($Q, "...", ...)
+              - focus-metavariable: $Q
+            by-side-effect: true
+          - patterns:
+              - pattern: snprintf($Q, $N, $FMT, $A, ...)
+              - focus-metavariable: $Q
+            by-side-effect: true
+          - patterns:
+              - pattern: $A + $B
+              - pattern-not: '"..." + "..."'
+        pattern-sinks:
+          - patterns:
+              - pattern-either:
+                  - pattern: sqlite3_exec($DB, $SINK, ...)
+                  - pattern: sqlite3_prepare($DB, $SINK, ...)
+                  - pattern: sqlite3_prepare_v2($DB, $SINK, ...)
+                  - pattern: mysql_query($DB, $SINK)
+                  - pattern: mysql_real_query($DB, $SINK, ...)
+                  - pattern: PQexec($DB, $SINK)
+                  - pattern: SQLExecDirect($DB, $SINK, ...)
+              - focus-metavariable: $SINK
+      - id: c-path-from-input
+        mode: taint
+        languages: [c, cpp]
+        severity: ERROR
+        message: Input from outside the program chooses the file path. Resolve the path and check that it stays in the expected folder.
+        metadata: {cwe: ["CWE-22: Path Traversal"]}
+        pattern-sources:
+          - pattern: argv[$I]
+          - pattern: getenv(...)
+          - patterns:
+              - pattern-either:
+                  - pattern: fgets($BUF, ...)
+                  - pattern: gets($BUF)
+                  - pattern: recv($S, $BUF, ...)
+              - focus-metavariable: $BUF
+            by-side-effect: true
+        pattern-propagators:
+          - {pattern: "snprintf($TO, $N, $FMT, ..., $FROM, ...)", from: $FROM, to: $TO}
+          - {pattern: "sprintf($TO, $FMT, ..., $FROM, ...)", from: $FROM, to: $TO}
+          - {pattern: "strcat($TO, $FROM)", from: $FROM, to: $TO}
+        pattern-sanitizers:
+          - pattern: realpath(...)
+        pattern-sinks:
+          - patterns:
+              - pattern-either:
+                  - pattern: fopen($P, ...)
+                  - pattern: open($P, ...)
+                  - pattern: CreateFileA($P, ...)
+                  - pattern: unlink($P)
+              - focus-metavariable: $P
+      - id: rust-shell-command-from-variable
+        languages: [rust]
+        severity: ERROR
+        message: A command that is not a fixed string goes to a shell. Call the program directly with its own arguments.
+        metadata: {cwe: ["CWE-78: OS Command Injection"]}
+        patterns:
+          - pattern-either:
+              - pattern: Command::new("sh").arg("-c").arg($X)
+              - pattern: Command::new("bash").arg("-c").arg($X)
+              - pattern: Command::new("cmd").arg("/C").arg($X)
+              - pattern: std::process::Command::new("sh").arg("-c").arg($X)
+          - pattern-not: $C.arg("-c").arg("...")
+          - pattern-not: $C.arg("/C").arg("...")
+      - id: rust-sql-built-as-string
+        languages: [rust]
+        severity: ERROR
+        message: A SQL query is built with format!. Use bound parameters.
+        metadata: {cwe: ["CWE-89: SQL Injection"]}
+        pattern-either:
+          - pattern: $DB.execute(&format!(...), ...)
+          - pattern: $DB.query(&format!(...), ...)
+          - pattern: $DB.prepare(&format!(...))
+          - pattern: sqlx::query(&format!(...))
+          - pattern: diesel::sql_query(format!(...))
+          - patterns:
+              - pattern-inside: |
+                  let $Q = format!(...);
+                  ...
+              - pattern-either:
+                  - pattern: $DB.execute(&$Q, ...)
+                  - pattern: $DB.query(&$Q, ...)
+                  - pattern: $DB.prepare(&$Q)
+                  - pattern: sqlx::query(&$Q)
+      - id: swift-sql-built-as-string
+        languages: [swift]
+        severity: ERROR
+        message: A SQL query holds an interpolated value. Bind the value with sqlite3_bind.
+        metadata: {cwe: ["CWE-89: SQL Injection"]}
+        patterns:
+          - pattern-either:
+              - pattern: sqlite3_exec($DB, $Q, ...)
+              - pattern: sqlite3_prepare_v2($DB, $Q, ...)
+              - pattern: try $DB.execute($Q)
+          - metavariable-regex:
+              metavariable: $Q
+              regex: .*\\\(.*
+      - id: csharp-process-from-variable
+        mode: taint
+        languages: [csharp]
+        severity: ERROR
+        message: Request data reaches a process start. Use a fixed program and a checked argument list.
+        metadata: {cwe: ["CWE-78: OS Command Injection"]}
+        pattern-sources: &web
+          - pattern: Request.Query[...]
+          - pattern: Request.Form[...]
+          - pattern: Request.QueryString[...]
+          - pattern: Request.Params[...]
+          - patterns:
+              - pattern-inside: |
+                  public $R $M(..., string $ARG, ...) { ... }
+              - pattern-inside: |
+                  class $C : $BASE { ... }
+              - metavariable-regex: {metavariable: $BASE, regex: ".*Controller(Base)?$"}
+              - focus-metavariable: $ARG
+        pattern-sinks:
+          - pattern: Process.Start(...)
+          - pattern: new ProcessStartInfo(...)
+      - id: csharp-path-from-request
+        mode: taint
+        languages: [csharp]
+        severity: ERROR
+        message: Request data chooses the file path. Resolve it with Path.GetFullPath and check that it stays in the expected folder.
+        metadata: {cwe: ["CWE-22: Path Traversal"]}
+        pattern-sources: *web
+        pattern-sanitizers:
+          - pattern: Path.GetFileName(...)
+        pattern-sinks:
+          - pattern: File.$READ(...)
+          - pattern: new FileStream(...)
+          - pattern: PhysicalFile(...)
+      - id: csharp-sql-built-as-string
+        mode: taint
+        languages: [csharp]
+        severity: ERROR
+        message: Request data is part of a SQL string. Use parameters.
+        metadata: {cwe: ["CWE-89: SQL Injection"]}
+        pattern-sources: *web
+        pattern-sinks:
+          - pattern: new SqlCommand(...)
+          - pattern: new MySqlCommand(...)
+          - pattern: new NpgsqlCommand(...)
+          - pattern: $CTX.$SET.FromSqlRaw(...)
+          - pattern: $DB.ExecuteSqlRaw(...)
+      - id: csharp-html-from-request
+        mode: taint
+        languages: [csharp]
+        severity: ERROR
+        message: Request data is written to the page without encoding. Use HtmlEncoder or a Razor view.
+        metadata: {cwe: ["CWE-79: Cross-site Scripting"]}
+        pattern-sources: *web
+        pattern-sanitizers:
+          - pattern: HtmlEncoder.Default.Encode(...)
+          - pattern: HttpUtility.HtmlEncode(...)
+          - pattern: WebUtility.HtmlEncode(...)
+        pattern-sinks:
+          - pattern: Response.Write(...)
+          - pattern: Html.Raw(...)
+          - pattern: Content(..., "text/html")
+          - pattern: new HtmlString(...)
+      # Missed by the public packs on the fixture repository (2026-12-25): Go, Java, Kotlin and Ruby forms.
+      - id: go-request-to-command
+        mode: taint
+        languages: [go]
+        severity: ERROR
+        message: Request data reaches a command. Use a fixed program and checked arguments, without a shell.
+        metadata: {cwe: ["CWE-78: OS Command Injection"]}
+        pattern-sources:
+          - patterns:
+              - pattern-either:
+                  - pattern: $R.URL.Query()
+                  - pattern: $R.FormValue(...)
+                  - pattern: $R.PostFormValue(...)
+                  - pattern: $R.Header.Get(...)
+                  - pattern: $R.PathValue(...)
+        pattern-sinks:
+          - pattern: exec.Command(...)
+          - pattern: exec.CommandContext(...)
+      - id: java-request-to-command
+        mode: taint
+        languages: [java]
+        severity: ERROR
+        message: Request data reaches a command. Use a fixed program and checked arguments, without a shell.
+        metadata: {cwe: ["CWE-78: OS Command Injection"]}
+        pattern-sources:
+          - pattern: $REQ.getParameter(...)
+          - pattern: $REQ.getHeader(...)
+          - pattern: $REQ.getQueryString(...)
+        pattern-sinks:
+          - pattern: Runtime.getRuntime().exec(...)
+          - pattern: new ProcessBuilder(...)
+      - id: kotlin-sql-built-as-string
+        languages: [kotlin]
+        severity: ERROR
+        message: A SQL query is built as a string. Use a prepared statement with bound values.
+        metadata: {cwe: ["CWE-89: SQL Injection"]}
+        patterns:
+          - pattern-either:
+              - pattern: $ST.executeQuery("..." + $X)
+              - pattern: $ST.executeQuery("..." + $X + "...")
+              - pattern: $ST.executeUpdate("..." + $X + "...")
+              - pattern: $ST.execute("..." + $X + "...")
+              - pattern: $ST.executeQuery("...$X...")
+              - pattern: $ST.rawQuery("..." + $X + "...", ...)
+      - id: ruby-command-from-variable
+        languages: [ruby]
+        severity: ERROR
+        message: A command holds an interpolated value and goes to the shell. Pass the program and its arguments as separate values.
+        metadata: {cwe: ["CWE-78: OS Command Injection"]}
+        pattern-either:
+          - pattern: system("...#{$X}...")
+          - pattern: exec("...#{$X}...")
+          - pattern: IO.popen("...#{$X}...")
+          - pattern: Open3.capture2("...#{$X}...")
+          - pattern: Open3.capture3("...#{$X}...")
+  IAM_REGO: |
+    # METADATA
+    # title: IAM policy grants every action on every resource
+    # description: An Allow statement with Action "*" and Resource "*" gives full admin rights.
+    # scope: package
+    # schemas:
+    #   - input: schema["cloud"]
+    # custom:
+    #   id: GATE-0001
+    #   long_id: gate-aws-iam-admin-wildcard
+    #   provider: aws
+    #   service: iam
+    #   severity: CRITICAL
+    #   recommended_action: List the exact actions and resources the policy needs.
+    #   input:
+    #     selector:
+    #       - type: cloud
+    #         subtypes:
+    #           - service: iam
+    #             provider: aws
+    package user.gate.aws.iam.gate0001
+
+    import rego.v1
+
+    as_list(x) := x if is_array(x)
+
+    as_list(x) := [x] if not is_array(x)
+
+    grants_all(document) if {
+    	value := json.unmarshal(document)
+    	some statement in as_list(value.Statement)
+    	lower(statement.Effect) == "allow"
+    	"*" in as_list(statement.Action)
+    	"*" in as_list(statement.Resource)
+    }
+
+    policies contains policy if {
+    	some policy in input.aws.iam.policies
+    }
+
+    policies contains policy if {
+    	some kind in ["roles", "users", "groups"]
+    	some owner in input.aws.iam[kind]
+    	some policy in owner.policies
+    }
+
+    deny contains res if {
+    	some policy in policies
+    	grants_all(policy.document.value)
+    	res := result.new("IAM policy allows every action (\"*\") on every resource (\"*\").", policy.document)
+    }
+
+jobs:
+  plan:
+    name: "Plan"
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      gates: ${{ steps.plan.outputs.gates }}
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - name: "Check the start and the gates input"
+        id: plan
+        env:
+          GATES: ${{ inputs.gates }}
+        run: python3 <(printf '%s' "$BASELINE_PY") plan
+
+  scan:
+    name: "#${{ matrix.gate }} ${{ matrix.title }}"
+    needs: [plan]
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    steps:
+      - name: "Get every branch, tag and pull request"
+        env:
+          TOKEN: ${{ github.token }}
+          REPO_URL: ${{ github.server_url }}/${{ github.repository }}
+        run: python3 <(printf '%s' "$BASELINE_PY") fetch
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        if: matrix.gate == '303'
+        with:
+          python-version: "3.12"
+      - name: "Install Semgrep"
+        if: matrix.gate == '303'
+        run: pip install --quiet "semgrep==$SEMGREP_VERSION" pyyaml
+      - uses: aquasecurity/setup-trivy@81e514348e19b6112ce2a7e3ecbafe19c1e1f567 # v0.3.1
+        if: matrix.gate == '221' || matrix.gate == '211' || matrix.gate == '205'
+        with:
+          version: ${{ env.TRIVY_VERSION }}
+          cache: true
+      - name: "Scan all code and history"
+        env:
+          SCAN: ${{ matrix.run }}
+        run: python3 <(printf '%s' "$BASELINE_PY") "$SCAN"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: baseline-${{ matrix.gate }}
+          path: ${{ runner.temp }}/baseline/out
+          if-no-files-found: error
+
+  report:
+    name: "Report"
+    needs: [plan, scan]
+    if: always() && needs.plan.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        continue-on-error: true
+        with:
+          pattern: baseline-*
+          path: results
+      - name: "Write the report"
+        env:
+          PICKED: ${{ needs.plan.outputs.gates }}
+        run: python3 <(printf '%s' "$BASELINE_PY") report
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: security-baseline-report
+          path: |
+            report.md
+            baseline.csv
