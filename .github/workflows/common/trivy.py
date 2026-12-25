@@ -1,0 +1,35 @@
+"""Trivy and the CISA KEV list, used by the sca, container and iac gates."""
+import json, urllib.request
+from common import RAW, TMP, clean, run
+
+KEV_URLS = ["https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json",
+            "https://raw.githubusercontent.com/cisagov/kev-data/main/known_exploited_vulnerabilities.json"]
+
+
+def load_kev():
+    for url in KEV_URLS:
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "security-baseline-scan"})
+            items = json.load(urllib.request.urlopen(req, timeout=60))["vulnerabilities"]
+            if len(items) > 1000:
+                print(f"CISA KEV list: {len(items)} CVEs")
+                return {i["cveID"]: i for i in items}
+        except Exception as error:
+            print(f"::warning::CISA KEV list not read from {url}: {clean(error)}")
+    raise SystemExit("::error::no CISA KEV list, so no CVE can be checked")
+
+
+def kev_hits(report, kev):
+    for r in report.get("Results") or []:
+        for v in r.get("Vulnerabilities") or []:
+            cve = next((i for i in [v["VulnerabilityID"], *(v.get("VendorIDs") or [])] if i in kev), None)
+            if cve:
+                yield r["Target"], v, cve, {
+                    "control": "C-01", "rule": cve, "detail": f"{v['PkgName']} {v.get('InstalledVersion', '')}, fixed in {v.get('FixedVersion') or 'no fix listed'}, "
+                    f"in KEV since {kev[cve]['dateAdded']}, ransomware use: {kev[cve]['knownRansomwareCampaignUse']}"}
+
+
+def trivy(kind, target, name, *extra):
+    run("trivy", kind, "--quiet", "--timeout", "5h", "--format", "json", "--output", f"{RAW}/{name}.json", *extra, target, cwd=f"{TMP}/tree")
+    with open(f"{RAW}/{name}.json") as fh:
+        return json.load(fh)
