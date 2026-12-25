@@ -39,8 +39,8 @@ GitHub shows the "Run workflow" button once the file is on the default branch.
 
 ## Results
 
-- The run summary lists what each gate found, and what its tools could not read.
-- The `security-baseline-report` artifact holds `report.md` and `baseline.csv`.
+- The run page shows a summary: what each gate found, and what its tools could not read.
+- The report is one JSON file per gate: `<gate>.json` in the artifact `baseline-<gate>`, for example `301.json` in `baseline-301`. Gate 221 also has the SBOM (`sbom.cdx.json`).
 - "In code now" means the finding is in the commit the run started on. "History only" means it is in an older commit, another branch, a tag or a pull request.
 - Findings do not fail the run. A scan that breaks does.
 - Secret values are not written to the log, the summary or the artifacts.
