@@ -110,14 +110,15 @@ def checkout_now():
     os.makedirs(PAST, exist_ok=True)
 
 
-def past_files(want, keep=lambda path, data: True, limit=1_000_000):
-    """Write each file version that is not in the current code to PAST/<n>/<path>. Returns {n: info} and the index."""
+def past_files(want, keep=lambda path, data: True):
+    """Write each file version that is not in the current code to PAST/<n>/<path>. Returns {n: info} and the index.
+    No size limit here: a gate that leaves a version out says so in its gaps."""
     index, now, blobs, info = history(want), head_files(), Blobs(), {}
     for (path, blob), (commit, date) in index.items():
         if now.get(path) == blob:
             continue
         data = blobs.read(blob)
-        if len(data) <= limit and keep(path, data):
+        if keep(path, data):
             n = str(len(info) + 1)
             put(f"{PAST}/{n}", path, data)
             info[n] = {"commit": commit, "date": date}

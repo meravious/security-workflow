@@ -1,6 +1,6 @@
 """Trivy and the CISA KEV list, used by the sca, container and iac gates."""
-import json, urllib.request
-from common import RAW, TMP, clean, run
+import json, os, urllib.request
+from common import E, RAW, TMP, clean, run
 
 KEV_URLS = ["https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json",
             "https://raw.githubusercontent.com/cisagov/kev-data/main/known_exploited_vulnerabilities.json"]
@@ -29,7 +29,17 @@ def kev_hits(report, kev):
                     f"in KEV since {kev[cve]['dateAdded']}, ransomware use: {kev[cve]['knownRansomwareCampaignUse']}"}
 
 
+def trivy_run(kind, *args):
+    """Trivy from its pinned image: same paths inside and outside, files owned by this user, one database folder for all calls of the job."""
+    cache, sock = f"{TMP}/trivy-cache", "/var/run/docker.sock"
+    os.makedirs(cache, exist_ok=True)
+    local = kind == "image" and "remote" not in args   # only an image built on this machine needs the Docker socket
+    run("docker", "run", "--rm", "--user", f"{os.getuid()}:{os.getgid()}", "-v", f"{TMP}:{TMP}", "-w", f"{TMP}/tree",
+        *(["-v", f"{sock}:{sock}", "--group-add", os.stat(sock).st_gid] if local else []),
+        E("TRIVY_IMAGE"), kind, "--cache-dir", cache, "--quiet", "--timeout", "5h", *args)
+
+
 def trivy(kind, target, name, *extra):
-    run("trivy", kind, "--quiet", "--timeout", "5h", "--format", "json", "--output", f"{RAW}/{name}.json", *extra, target, cwd=f"{TMP}/tree")
+    trivy_run(kind, "--format", "json", "--output", f"{RAW}/{name}.json", *extra, target)
     with open(f"{RAW}/{name}.json") as fh:
         return json.load(fh)
