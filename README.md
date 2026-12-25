@@ -1,6 +1,7 @@
 # security-workflow
 
-One reusable GitHub workflow that scans all code and all git history of the repository that calls it.
+One reusable GitHub workflow that scans the main branch of the repository that calls it: all code, and every older version in its git history.
+Main means the default branch of that repository. Other branches, tags and open pull requests are not scanned.
 It starts by hand only.
 
 | Gate | Tools |
@@ -45,6 +46,22 @@ Type `all` (the default), or one or more gate names separated by commas, for exa
 
 - The run page shows a summary: what each gate found, and what its tools could not read.
 - The report is one JSON file per gate: `<gate>.json` in the artifact `baseline-<gate>`, for example `secrets.json` in `baseline-secrets`. The `sca` gate also has the SBOM (`sbom.cdx.json`).
-- "In code now" means the finding is in the commit the run started on. "History only" means it is in an older commit, another branch, a tag or a pull request.
+- "In code now" means the finding is in the newest commit of the main branch. "History only" means it is only in an older version.
 - Findings do not fail the run. A scan that breaks does.
 - Secret values are not written to the log, the summary or the artifacts.
+
+## Files
+
+| File | What it does |
+|---|---|
+| `.github/workflows/security-baseline-scan.yaml` | The jobs, the tool versions and the pinned actions |
+| `scan/run.py` | Starts one part |
+| `scan/plan.py` | Checks the start and the gate names |
+| `scan/fetch.py` | Gets the main branch with its history |
+| `scan/gates/` | One script per gate |
+| `scan/trivy.py` | Trivy and the CISA KEV list, for the three Trivy gates |
+| `scan/common.py` | Shared functions |
+| `scan/report.py` | The summary page |
+| `scan/rules/` | Gitleaks, Semgrep and Trivy rules |
+
+Each job gets these files from this repository, at the commit the caller pinned. This repository must stay public: a job cannot read them from a private one.
