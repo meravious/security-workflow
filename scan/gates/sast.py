@@ -1,0 +1,99 @@
+"""SAST: Semgrep."""
+import collections, json, os, re, urllib.request
+from common import E, NOW, RAW, RULES, TMP, checkout_now, gap, merge, past_files, place, run, save, scope, some
+
+LANG = {"python": "py", "javascript": "js jsx mjs cjs", "typescript": "ts tsx mts cts", "java": "java", "kotlin": "kt kts", "scala": "scala", "csharp": "cs",
+        "go": "go", "php": "php", "ruby": "rb", "c": "c h", "cpp": "cc cpp cxx hpp hh hxx", "rust": "rs", "swift": "swift", "apex": "cls",
+        "bash": "sh bash", "PowerShell": "ps1 psm1", "Visual Basic": "vb", "Objective-C": "m mm", "Perl": "pl pm", "Lua": "lua", "Dart": "dart",
+        "Delphi": "pas dpr", "Groovy": "groovy", "SQL": "sql", "Elixir": "ex exs", "Batch": "bat cmd"}
+EXT = {e: lang for lang, exts in LANG.items() for e in exts.split()}
+SAME = {"kt": "kotlin", "js": "javascript", "ts": "typescript", "py": "python", "golang": "go", "c#": "csharp", "c++": "cpp", "sh": "bash"}
+TEMPLATES = {"html", "htm", "vue", "svelte", "ejs", "erb", "jinja", "j2", "jsp", "cshtml", "razor", "twig", "mustache", "hbs", "tf", "yml", "yaml"}
+CWES = {"78": "C-01", "22": "C-02", "89": "C-03", "79": "C-04"}
+
+
+def cwes(meta):
+    tags = (meta or {}).get("cwe") or []
+    tags = [tags] if isinstance(tags, str) else tags
+    return {m.group(1) for t in tags for m in [re.match(r"CWE-(\d+)\b", str(t))] if m} & set(CWES)
+
+
+def ext(path):
+    return path.rsplit(".", 1)[-1].lower() if "." in path.rsplit("/", 1)[-1] else ""
+
+
+def sast():
+    import yaml
+    loader = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+    rules, covered = {}, collections.defaultdict(set)
+    with open(f"{RULES}/semgrep-rules.yml", encoding="utf-8") as fh:
+        sources = [(p, None) for p in E("SEMGREP_PACKS").split()] + [("local", fh.read())]
+    for name, body in sources:
+        if body is None:
+            req = urllib.request.Request(f"https://semgrep.dev/c/p/{name}", headers={"User-Agent": "security-baseline-scan"})
+            body = urllib.request.urlopen(req, timeout=120).read()
+        for r in yaml.load(body, loader)["rules"]:
+            hit = cwes(r.get("metadata"))
+            if hit:   # the gate counts these four CWEs only, so no other rule is loaded: a long history scans in a fraction of the time
+                rules[r["id"]] = r
+                for lang in r["languages"]:
+                    covered[SAME.get(lang.lower(), lang.lower())] |= {CWES[c] for c in hit}
+    with open(f"{RAW}/rules.yaml", "w") as fh:
+        json.dump({"rules": list(rules.values())}, fh)
+    print(f"Semgrep rules for CWE-78, 22, 89 and 79: {len(rules)}")
+    want = lambda p: (ext(p) in EXT or ext(p) in TEMPLATES) and not p.startswith(".github/")
+    checkout_now()
+    info, index, now = past_files(want)
+    with open(f"{TMP}/tree/.semgrepignore", "w") as fh:   # Semgrep skips tests, build and vendor folders without this file
+        fh.write("node_modules/\n*.min.js\n")
+    run("semgrep", "scan", "--metrics=off", "--disable-version-check", "--no-git-ignore", "--disable-nosem", "--quiet", "--json",
+        "--output", f"{RAW}/semgrep.json", "--config", f"{RAW}/rules.yaml", "--exclude", ".github", ".", cwd=f"{TMP}/tree")
+    with open(f"{RAW}/semgrep.json") as fh:
+        data = json.load(fh)
+    found, marked = [], 0
+    for r in data["results"]:
+        hit, path = cwes(r["extra"].get("metadata")), f"{TMP}/tree/{r['path']}"
+        at = place(r["path"], info, index, now)
+        if r["extra"].get("is_ignored"):
+            marked += at["where"] == "now"
+            continue
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            code = " ".join(" ".join(fh.read().split("\n")[r["start"]["line"] - 1:r["end"]["line"]]).split())
+        for c in hit:
+            found.append(dict(at, control=CWES[c], line=r["start"]["line"], rule=r["check_id"].split(".")[-1], detail=f"CWE-{c}", code=code))
+    current = merge([f for f in found if f["where"] == "now"], lambda f: (f["control"], f["file"], f["line"]))
+    same = collections.defaultdict(list)
+    for f in current:
+        same[f["control"], f["file"], f["code"]].append(f)
+    older = []
+    for f in merge([f for f in found if f["where"] == "history"], lambda f: (f["control"], f["file"], f["code"])):
+        for hit in same.get((f["control"], f["file"], f["code"]), []):   # still there: only the first commit is news
+            if f["date"] and f["date"] <= (hit["date"] or "9"):
+                hit["commit"], hit["date"] = f["commit"], f["date"]
+            hit["versions"] += f["versions"]
+        if (f["control"], f["file"], f["code"]) not in same:
+            older.append(f)
+    for f in current + older:
+        del f["code"]
+    gaps, files = [], collections.Counter(EXT[ext(p)] for p in {p for p, _ in index} | set(now) if ext(p) in EXT and not p.startswith(".github/"))
+    for lang, n in files.most_common():
+        missing = [c for c in CWES.values() if c not in covered[lang]]
+        if missing:
+            gaps.append(gap(missing, f"{lang}: {n} file(s), Semgrep has no rule for {', '.join(sorted(missing))}"))
+    big = [p for p in now if ext(p) in EXT and os.path.isfile(f"{NOW}/{p}") and os.path.getsize(f"{NOW}/{p}") > 1_000_000]
+    if big:
+        gaps.append(gap(list(CWES.values()), f"Over 1 MB, not scanned: {some(big)}"))
+    done = {p.removeprefix("./") for p in data["paths"]["scanned"]}
+    left = [p for p in now if ext(p) in EXT and covered[EXT[ext(p)]] and not p.startswith(".github/") and p not in big and f"now/{p}" not in done]
+    if left:
+        gaps.append(gap(list(CWES.values()), f"{len(left)} file(s) skipped by Semgrep (node_modules, minified or an ignore file): {some(left)}"))
+    broken = collections.defaultdict(set)
+    for e in data["errors"]:
+        kind = e["type"] if isinstance(e["type"], str) else e["type"][0]
+        if e.get("path", "").removeprefix("./").startswith("now/"):
+            broken[kind].add(e["path"].removeprefix("./")[4:])
+    for kind, paths in broken.items():
+        gaps.append(gap([], f"Semgrep {kind} in {len(paths)} file(s): {some(paths)}"))
+    if marked:
+        gaps.append(gap([], f"{marked} finding(s) in current code carry a nosemgrep mark and are not listed"))
+    save("sast", current + older, gaps, dict(scope(), languages=dict(files)))
