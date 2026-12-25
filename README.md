@@ -45,12 +45,12 @@ Type `all` (the default), or one or more gate names separated by commas, for exa
 ## Results
 
 - The run page shows a summary: what each gate found, and what its tools could not read.
-- The artifact `baseline-<gate>` has two JSON files, both in SARIF 2.1.0:
+- The artifact `security-baseline` is one zip with that summary (`summary.md`) and a folder per gate. Each folder has two JSON files, both in SARIF 2.1.0:
   - `<gate>.sarif.json`: our report. Only the controls of the gate, one result per problem, and what was not covered.
   - `<gate>.raw.sarif.json`: every result of each tool, before our filter. One run per tool or scan target. Semgrep and Gitleaks only run the rules of this workflow, so their raw results are limited to those. Code snippets are left out.
-- The `sca` gate also has the SBOM (`sbom.cdx.json`, CycloneDX).
+- The `sca` folder also has the SBOM (`sbom.cdx.json`, CycloneDX).
 - "In code now" means the finding is in the newest commit of the main branch. "History only" means it is only in an older version.
-- Findings do not fail the run. A scan that breaks does.
+- Findings do not fail the run. A scan that breaks does. Then the zip has the other gates, and the parts it is made of (`baseline-<gate>`) stay next to it for "Re-run failed jobs".
 - Secret values are not written to the log, the summary or the artifacts.
 - Many lockfiles have no licences, so the `sca` gate looks them up on pypi.org (Python), api.deps.dev (npm, Maven, NuGet, Go, Cargo, RubyGems) and repo1.maven.org. This sends the names and versions of those packages there, also of private ones. A package without a known licence is named in the report.
 - The `container` gate builds every Dockerfile, also each older version, with the files of the commit that brought it. The build runs on the runner and gets today's base image and packages. If it fails, only the base image is scanned. Older versions get 120 minutes in total, newest first (`OLD_BUILD_MINUTES`).

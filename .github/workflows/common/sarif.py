@@ -74,7 +74,6 @@ def raw_runs(gate, commit, spot, about):
 
 
 def save(gate, findings, gaps, scope, spot=None, about={}):
-    os.makedirs(OUT, exist_ok=True)
     findings.sort(key=lambda f: (f["where"] != "now", f["control"], not f.get("live"), f["file"], f.get("line", 0)))
     title, names = GATES[gate]
     commit = scope.pop("commit")

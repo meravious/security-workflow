@@ -3,7 +3,7 @@ import glob, json, os, re, shutil, subprocess
 
 E = os.environ.get
 TMP = E("RUNNER_TEMP", "/tmp") + "/baseline"
-REPO, NOW, PAST, RAW, OUT = f"{TMP}/repo.git", f"{TMP}/tree/now", f"{TMP}/tree/past", f"{TMP}/raw", f"{TMP}/out"
+REPO, NOW, PAST, RAW, OUT = f"{TMP}/repo.git", f"{TMP}/tree/now", f"{TMP}/tree/past", f"{TMP}/raw", f"{TMP}/out/{E('SCAN', '')}"   # out/<gate>: the folder of the gate in the zip
 GATES = {
     "secrets": ("Secrets", {"C-01": "Cloud credential (AWS, Azure)", "C-02": "GitHub PAT or npm token", "C-03": "Private key"}),
     "sast": ("SAST", {"C-01": "OS command injection (CWE-78)", "C-02": "Path traversal (CWE-22)",

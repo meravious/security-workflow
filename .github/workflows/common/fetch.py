@@ -1,12 +1,11 @@
 """Get the main branch (the default branch of the repository) with its full history. No other branch, tag or pull request."""
 import base64, json, os, shutil
-from common import E, OUT, RAW, REPO, TMP, Blobs, git, history, run, text
+from common import E, RAW, REPO, TMP, Blobs, git, history, run, text
 
 
 def fetch():
     shutil.rmtree(TMP, ignore_errors=True)
-    for d in (RAW, OUT):
-        os.makedirs(d)
+    os.makedirs(RAW)
     branch = E("BRANCH")
     if not branch:
         raise SystemExit("::error::The name of the default branch is missing")

@@ -112,7 +112,20 @@ jobs:
         with:
           pattern: baseline-*
           path: results
+          merge-multiple: true
       - name: "Write the run summary"
         env:
           PICKED: ${{ needs.plan.outputs.gates }}
         run: python3 scanner/.github/workflows/common/run.py report
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: baseline-summary
+          path: summary.md
+      - name: "Put all reports in one zip, one folder per gate"
+        if: always()
+        uses: actions/upload-artifact/merge@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: security-baseline
+          pattern: baseline-*
+          delete-merged: ${{ needs.scan.result == 'success' }} # after a broken scan the parts stay, "Re-run failed jobs" needs them

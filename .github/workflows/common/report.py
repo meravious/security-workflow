@@ -13,7 +13,7 @@ def report():
             data[g] = load(files[0])
         else:
             broken.append(g)
-    lines = [f"# Security baseline scan: {clean(E('GITHUB_REPOSITORY'))}", "", "Full report, in the artifact `baseline-<gate>`: `<gate>.sarif.json` (this list) and `<gate>.raw.sarif.json` (all that the tools reported).", ""]
+    lines = [f"# Security baseline scan: {clean(E('GITHUB_REPOSITORY'))}", "", "Full report, in the artifact `security-baseline`, one folder per gate: `<gate>.sarif.json` (this list) and `<gate>.raw.sarif.json` (all that the tools reported).", ""]
     if data:
         d = next(iter(data.values()))
         lines += [f"Scanned: branch `{clean(d['scope']['branch'])}`, {d['scope']['commits']} commits. No other branch, tag or pull request. "
@@ -50,6 +50,8 @@ def report():
             if len(mine) > 100:
                 lines.append(f"\n{len(mine) - 100} more in `{g}.sarif.json`.")
     body = "\n".join(lines) + "\n"
+    with open("summary.md", "w") as fh:
+        fh.write(body)
     with open(E("GITHUB_STEP_SUMMARY", os.devnull), "a") as fh:   # GitHub drops a summary over 1 MiB
         fh.write(body if len(body.encode()) < 1_000_000 else body.encode()[:900_000].decode("utf-8", "ignore").rsplit("\n", 1)[0] + "\n\nCut here. The full list is in the SARIF files.\n")
     print(body)
