@@ -11,6 +11,7 @@ EXT = {e: lang for lang, exts in LANG.items() for e in exts.split()}
 SAME = {"kt": "kotlin", "js": "javascript", "ts": "typescript", "py": "python", "golang": "go", "c#": "csharp", "c++": "cpp", "sh": "bash"}
 TEMPLATES = {"html", "htm", "vue", "svelte", "ejs", "erb", "jinja", "j2", "jsp", "cshtml", "razor", "twig", "mustache", "hbs", "tf", "yml", "yaml"}
 CWES = {"78": "C-01", "22": "C-02", "89": "C-03", "79": "C-04"}
+LIMIT = 1_000_000   # bytes, Semgrep's own limit
 
 
 def cwes(meta):
@@ -44,7 +45,8 @@ def scan():
     print(f"Semgrep rules for CWE-78, 22, 89 and 79: {len(rules)}")
     want = lambda p: (ext(p) in EXT or ext(p) in TEMPLATES) and not p.startswith(".github/")
     checkout_now()
-    info, index, now = past_files(want)
+    big_old = []   # Semgrep does not read files over 1 MB
+    info, index, now = past_files(want, lambda p, data: len(data) <= LIMIT or big_old.append(p))
     with open(f"{TMP}/tree/.semgrepignore", "w") as fh:   # Semgrep skips tests, build and vendor folders without this file
         fh.write("node_modules/\n*.min.js\n")
     run("semgrep", "scan", "--metrics=off", "--disable-version-check", "--no-git-ignore", "--disable-nosem", "--quiet", "--json",
@@ -81,9 +83,11 @@ def scan():
         missing = [c for c in CWES.values() if c not in covered[lang]]
         if missing:
             gaps.append(gap(missing, f"{lang}: {n} file(s), Semgrep has no rule for {', '.join(sorted(missing))}"))
-    big = [p for p in now if ext(p) in EXT and os.path.isfile(f"{NOW}/{p}") and os.path.getsize(f"{NOW}/{p}") > 1_000_000]
+    big = [p for p in now if ext(p) in EXT and os.path.isfile(f"{NOW}/{p}") and os.path.getsize(f"{NOW}/{p}") > LIMIT]
     if big:
         gaps.append(gap(list(CWES.values()), f"Over 1 MB, not scanned: {some(big)}"))
+    if big_old := [p for p in big_old if ext(p) in EXT]:
+        gaps.append(gap(list(CWES.values()), f"{len(big_old)} older file version(s) over 1 MB, not scanned: {some(set(big_old))}"))
     done = {p.removeprefix("./") for p in data["paths"]["scanned"]}
     left = [p for p in now if ext(p) in EXT and covered[EXT[ext(p)]] and not p.startswith(".github/") and p not in big and f"now/{p}" not in done]
     if left:
@@ -91,10 +95,11 @@ def scan():
     broken = collections.defaultdict(set)
     for e in data["errors"]:
         kind = e["type"] if isinstance(e["type"], str) else e["type"][0]
-        if e.get("path", "").removeprefix("./").startswith("now/"):
-            broken[kind].add(e["path"].removeprefix("./")[4:])
-    for kind, paths in broken.items():
-        gaps.append(gap([], f"Semgrep {kind} in {len(paths)} file(s): {some(paths)}"))
+        if e.get("path"):
+            at = place(e["path"], info, index, now)
+            broken[kind, at["where"]].add(at["file"])
+    for (kind, where), paths in broken.items():
+        gaps.append(gap([], f"Semgrep {kind} in {'older versions of ' if where == 'history' else ''}{len(paths)} file(s): {some(paths)}"))
     if marked:
         gaps.append(gap([], f"{marked} finding(s) in current code carry a nosemgrep mark and are not listed"))
     save("sast", current + older, gaps, dict(scope(), languages=dict(files)))
