@@ -1,9 +1,9 @@
 """SAST: Semgrep."""
-import collections, json, os, re, urllib.request
-from common import E, NOW, RAW, TMP, checkout_now, gap, left_out, merge, past_files, past_paths, place, repo_path, run, scope, some
+import collections, os, re
+from common import E, NOW, TMP, checkout_now, gap, left_out, merge, past_files, past_paths, place, repo_path, scope, some
 from sarif import save
+from semgrep import load_rules, semgrep
 
-HERE = os.path.dirname(os.path.abspath(__file__))   # the rules are next to this file
 LANG = {"python": "py", "javascript": "js jsx mjs cjs", "typescript": "ts tsx mts cts", "java": "java", "kotlin": "kt kts", "scala": "scala", "csharp": "cs",
         "go": "go", "php": "php", "ruby": "rb", "c": "c h", "cpp": "cc cpp cxx hpp hh hxx", "rust": "rs", "swift": "swift", "apex": "cls",
         "bash": "sh bash", "PowerShell": "ps1 psm1", "Visual Basic": "vb", "Objective-C": "m mm", "Perl": "pl pm", "Lua": "lua", "Dart": "dart",
@@ -33,23 +33,13 @@ def script(data):   # the language of a file without an extension, from its firs
 
 
 def scan():
-    import yaml
-    loader = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
     rules, covered = {}, collections.defaultdict(set)
-    with open(f"{HERE}/semgrep-rules.yml", encoding="utf-8") as fh:
-        sources = [(p, None) for p in E("SEMGREP_PACKS").split()] + [("local", fh.read())]
-    for name, body in sources:
-        if body is None:
-            req = urllib.request.Request(f"https://semgrep.dev/c/p/{name}", headers={"User-Agent": "security-baseline-scan"})
-            body = urllib.request.urlopen(req, timeout=120).read()
-        for r in yaml.load(body, loader)["rules"]:
-            hit = cwes(r.get("metadata"))
-            if hit:   # the gate counts these four CWEs only, so no other rule is loaded: a long history scans in a fraction of the time
-                rules[r["id"]] = r
-                for lang in r["languages"]:
-                    covered[SAME.get(lang.lower(), lang.lower())] |= {CWES[c] for c in hit}
-    with open(f"{RAW}/rules.yaml", "w") as fh:
-        json.dump({"rules": list(rules.values())}, fh)
+    for r in load_rules(E("SEMGREP_RULES")).values():
+        hit = cwes(r.get("metadata"))
+        if hit:   # the gate counts these four CWEs only, so no other rule is loaded: a long history scans in a fraction of the time
+            rules[r["id"]] = r
+            for lang in r["languages"]:
+                covered[SAME.get(lang.lower(), lang.lower())] |= {CWES[c] for c in hit}
     print(f"Semgrep rules for CWE-78, 22, 89 and 79: {len(rules)}")
     want = lambda p: (ext(p) in EXT or ext(p) in TEMPLATES) and not p.startswith(".github/")
     bare = lambda p: "." not in p.rsplit("/", 1)[-1] and not p.startswith(".github/")
@@ -66,16 +56,7 @@ def scan():
             with open(f"{TMP}/tree/{p}", "wb") as fh:
                 fh.write(f"#!/usr/bin/env {program}\n".encode() + data.partition(b"\n")[2])
             os.chmod(f"{TMP}/tree/{p}", 0o755)
-    with open(f"{TMP}/tree/.semgrepignore", "w") as fh:   # Semgrep skips tests, build and vendor folders without this file
-        fh.write("node_modules/\n*.min.js\n")
-    run("semgrep", "scan", "--metrics=off", "--disable-version-check", "--no-git-ignore", "--disable-nosem", "--quiet", "--json",
-        "--output", f"{RAW}/semgrep.json", f"--sarif-output={RAW}/semgrep.sarif", "--config", f"{RAW}/rules.yaml", "--exclude", ".github", ".", cwd=f"{TMP}/tree")
-    with open(f"{RAW}/semgrep.sarif") as fh:
-        sarif = fh.read()
-    with open(f"{RAW}/semgrep.sarif", "w") as fh:   # Semgrep puts the folder of the rules file in front of each rule name
-        fh.write(sarif.replace(RAW.strip("/").replace("/", ".") + ".", ""))
-    with open(f"{RAW}/semgrep.json") as fh:
-        data = json.load(fh)
+    data = semgrep(rules, "--exclude", ".github")
     found, marked = [], 0
     for r in data["results"]:
         hit, path = cwes(r["extra"].get("metadata")), f"{TMP}/tree/{r['path']}"

@@ -1,32 +1,32 @@
-"""IaC Security: Trivy."""
+"""IaC Security: Trivy, and Semgrep for IAM admin policies."""
 import glob, os, re, shutil
-from common import NOW, PAST, RAW, TMP, Blobs, checkout_now, gap, git, history, left_out, merge, past_files, past_paths, place, put, repo_path, scope, some, text
+from common import E, NOW, PAST, TMP, Blobs, checkout_now, gap, git, history, left_out, merge, past_files, past_paths, place, put, repo_path, scope, some, text
 from sarif import save
+from semgrep import load_rules, semgrep
 from trivy import trivy
 
-HERE = os.path.dirname(os.path.abspath(__file__))   # the rules are next to this file
-IDS = {"I-01": ["GATE1"], "I-02": ["AWS107", "AWS105"], "I-03": ["KSV17", "KSV103", "KSV9", "KSV10", "KSV8", "KSV23", "KSV22"], "I-04": ["KSV111", "KSV44"]}
+IDS = {"I-02": ["AWS107", "AWS105"], "I-03": ["KSV17", "KSV103", "KSV9", "KSV10", "KSV8", "KSV23", "KSV22"], "I-04": ["KSV111", "KSV44"]}
 CHART = re.compile(r"Chart\.(yaml|lock)|\.helmignore|values[^/]*\.ya?ml|(templates|charts|crds)/.+")   # the parts of a Helm chart
 TF = re.compile(r"\.(tf|tf\.json|tfvars)$")
 
+UNREAD = re.compile(r"""aws_iam_policy_document|\binline_policy\b|AWS::IAM::|\bpolicy\s*=\s*(<<|"\s*{|(template)?file\()""")   # IAM policies that the Semgrep rule does not read
 
-def use_documents():
-    """Trivy reads an aws_iam_policy_document only when something uses it. Give each one a user, in the scan copy only: the finding still points to the document.
-    Returns the files where Trivy leaves out a policy."""
-    names, partly = {}, []
-    for path in filter(os.path.isfile, glob.glob(f"{TMP}/tree/**/*.tf", recursive=True, include_hidden=True)):
-        with open(path, encoding="utf-8", errors="replace") as fh:
-            body = fh.read()
-        names.setdefault(os.path.dirname(path), set()).update(re.findall(r'(?m)^\s*data\s+"?aws_iam_policy_document"?\s+"?([\w-]+)', body))
-        if any(re.match(r'resource\s+"?aws_iam_role"?\s', block) and len(re.findall(r"(?m)^\s*inline_policy\s*{", block)) > 1 for block in re.split(r"(?m)^(?=\w)", body)):
-            partly.append(os.path.relpath(path, f"{TMP}/tree"))
-    for folder, docs in names.items():
-        if docs:
-            with open(f"{folder}/baseline_scan_policy_users.tf", "w") as fh:
-                for n in sorted(docs):
-                    doc = f"data.aws_iam_policy_document.{n}"
-                    fh.write(f'resource "aws_iam_policy" "baseline_scan_{n}" {{\n  policy = try({doc}.json, {doc}[0].json, values({doc})[0].json)\n}}\n')
-    return partly
+
+def admin_policies():
+    """(file, line, resource) of each policy that allows every action on every resource, and the files with a policy that the rule does not read."""
+    data = semgrep(load_rules(E("SEMGREP_IAM_RULES")))
+    hits, unread = [], [e["path"] for e in data["errors"] if e.get("path")]
+    for r in data["results"]:
+        with open(f"{TMP}/tree/{r['path']}", encoding="utf-8", errors="replace") as fh:
+            above = "".join(fh.readlines()[:r["start"]["line"]])
+        owner = re.findall(r'(?m)^\s*(?:resource|data)\s+"?([\w-]+)"?\s+"?([\w-]+)', above)
+        hits.append((r["path"], r["start"]["line"], ".".join(owner[-1]) if owner else "", r["check_id"].split(".")[-1]))
+    for path in filter(os.path.isfile, glob.glob(f"{TMP}/tree/**/*", recursive=True, include_hidden=True)):
+        if re.search(r"\.(tf|tf\.json|ya?ml|json|template)$", path):
+            with open(path, encoding="utf-8", errors="replace") as fh:
+                if UNREAD.search(fh.read()):
+                    unread.append(os.path.relpath(path, f"{TMP}/tree"))
+    return hits, unread
 
 
 def ports(places):   # the ports of an open network rule: SSH and RDP in one group are two problems
@@ -42,8 +42,6 @@ def ports(places):   # the ports of an open network rule: SSH and RDP in one gro
 
 def scan():
     checkout_now()
-    os.makedirs(f"{RAW}/checks", exist_ok=True)
-    shutil.copy(f"{HERE}/gate_iam_admin.rego", f"{RAW}/checks")
     shutil.rmtree(f"{NOW}/.github", ignore_errors=True)
     skip = lambda p: p.startswith(".github/") or "node_modules/" in p
     single = lambda p: not skip(p) and re.search(r"\.(ya?ml|json|template)$", p) and not p.endswith(".tf.json")
@@ -75,9 +73,10 @@ def scan():
         for path, blob in files:
             put(f"{PAST}/{n}", path, blobs.read(blob))
     print(f"Older Terraform folder and Helm chart versions: {len(seen)}")
-    partly, found, other = use_documents(), [], 0
-    report = trivy("config", ".", "trivy", "--misconfig-scanners", "terraform,cloudformation,kubernetes,helm", "--config-check", f"{RAW}/checks",
-                   "--check-namespaces", "user")
+    admins, unread = admin_policies()
+    found, other = [dict(place(path, info, index, now), control="I-01", rule=rule, line=line, detail=f"IAM policy allows every action on every resource ({owner})")
+                    for path, line, owner, rule in admins], 0
+    report = trivy("config", ".", "trivy", "--misconfig-scanners", "terraform,cloudformation,kubernetes,helm")
     for r in report.get("Results") or []:
         for m in r.get("Misconfigurations") or []:
             name = re.sub(r"^AVD-|-", "", m["ID"])
@@ -103,7 +102,7 @@ def scan():
             broken.append(p)
     gaps = left_out(list(IDS), "Trivy could not read the file or a module it uses", broken)
     gaps += left_out(list(IDS), "A trivy:ignore comment hides findings", report["ignored"])
-    gaps += left_out(["I-01"], "Trivy reads only the first inline_policy of a role", partly)
+    gaps += left_out(["I-01"], "IAM policies in a form that no public rule reads (policy document, inline_policy, text, CloudFormation)", unread)
     gaps += left_out(list(IDS), "Trivy does not read nested blocks in Terraform JSON", glob.glob("**/*.tf.json", root_dir=f"{TMP}/tree", recursive=True, include_hidden=True))
     bicep = {p for p, _ in everything if p.endswith(".bicep")}
     if bicep:

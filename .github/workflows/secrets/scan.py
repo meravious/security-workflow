@@ -1,17 +1,17 @@
 """Secrets: Gitleaks and TruffleHog."""
-import hashlib, json, os, re, shutil
+import hashlib, json, os, re
 from common import E, RAW, REPO, Blobs, git, head_files, run, scope, some, text
 from sarif import link, location, save, tool_report
 
-HERE = os.path.dirname(os.path.abspath(__file__))   # the rules are next to this file
+LEAKS = ["aws-access-token", "azure-ad-client-secret", "github-pat", "npm-access-token", "private-key"]   # rules of Gitleaks itself
 
 
 def scan():
-    shutil.copy(f"{HERE}/gitleaks.toml", RAW)
     docker = ["docker", "run", "--rm", "-v", f"{REPO}:/repo:ro", "-v", f"{RAW}:/raw", "-e", "GIT_CONFIG_COUNT=1",
-              "-e", "GIT_CONFIG_KEY_0=safe.directory", "-e", "GIT_CONFIG_VALUE_0=*"]
+              "-e", "GIT_CONFIG_KEY_0=safe.directory", "-e", "GIT_CONFIG_VALUE_0=*",
+              "-e", "GITLEAKS_CONFIG_TOML=[extend]\nuseDefault = true"]   # never a config from the scanned repository
     # first-parent: also reads what a merge commit itself adds, which git log leaves out by default
-    run(*docker, E("GITLEAKS_IMAGE"), "git", "--config", "/raw/gitleaks.toml", "--ignore-gitleaks-allow", "--no-banner", "--exit-code", "183",
+    run(*docker, E("GITLEAKS_IMAGE"), "git", *(f"--enable-rule={r}" for r in LEAKS), "--ignore-gitleaks-allow", "--no-banner", "--exit-code", "183",
         "--log-opts=--all --full-history --diff-merges=first-parent", "--report-format", "json", "--report-path", "/raw/gitleaks.json", "/repo", ok=(0, 183))
     # The online check of a valid private key can hang for good and ignores TruffleHog's own timeout (3.97.9), so keys are found without it
     with open(f"{RAW}/trufflehog.json", "wb") as fh:
