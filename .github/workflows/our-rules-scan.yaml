@@ -1,0 +1,136 @@
+# Our rules scan: all code and all history of the main branch (the default branch of the repository that calls it).
+#   Our own rule files, and public rules.   secrets: Gitleaks, TruffleHog   sast: Semgrep   sca, container, iac: Trivy
+# Starts by hand only. Findings do not fail the run (existing findings go to a fix plan); a scan that breaks does.
+# The folder our-rules-scan/ next to this file has a folder per gate with its script and rules; common/ holds the shared parts. Each job gets them from this repository, at the same commit as this file.
+# Other repositories call this file: see README.md.
+name: Our rules scan
+run-name: "Our rules scan: ${{ inputs.gates }}"
+
+on:
+  workflow_dispatch:
+    inputs:
+      gates:
+        description: "all, or one or more of: secrets, sast, sca, container, iac (example: secrets,sca)"
+        type: string
+        default: all
+  workflow_call:
+    inputs:
+      gates:
+        description: "all, or one or more of: secrets, sast, sca, container, iac (example: secrets,sca)"
+        type: string
+        default: all
+
+permissions:
+  contents: read
+
+env:
+  RULES: "our own rule files (Gitleaks, Semgrep, Trivy) and the public rules for the same controls" # shown in the report
+  GITLEAKS_IMAGE: ghcr.io/gitleaks/gitleaks@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f # v8.30.1
+  TRUFFLEHOG_IMAGE: ghcr.io/trufflesecurity/trufflehog@sha256:52e67fef4d054ecff5c2ce4b4ae376626d1ef54aa0898b53cac19c25e92e14db # 3.97.9
+  SEMGREP_VERSION: 1.190.0
+  # From semgrep.dev, next to our semgrep-rules.yml: the packs, of which only the rules with one of the four CWEs are used
+  SEMGREP_PACKS: p/default p/owasp-top-ten p/cwe-top-25 p/security-audit p/command-injection p/sql-injection p/xss p/findsecbugs p/security-code-scan p/expressjs
+  TRIVY_IMAGE: ghcr.io/aquasecurity/trivy@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36 # v0.77.0
+  OLD_BUILD_MINUTES: 120 # container: time to build older Dockerfile versions, newest first. The report names those that are left
+
+jobs:
+  plan:
+    name: "Plan"
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      gates: ${{ steps.plan.outputs.gates }}
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - name: "Get the scan scripts, at the commit of this workflow"
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: scanner
+          persist-credentials: false
+      - name: "Check the start and the gates input"
+        id: plan
+        env:
+          GATES: ${{ inputs.gates }}
+        run: python3 scanner/.github/workflows/our-rules-scan/common/run.py plan
+
+  scan:
+    name: "${{ matrix.title }}"
+    needs: [plan]
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    steps:
+      - name: "Get the scan scripts, at the commit of this workflow"
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: scanner
+          persist-credentials: false
+      - name: "Get the main branch with its history"
+        env:
+          TOKEN: ${{ github.token }}
+          BRANCH: ${{ github.event.repository.default_branch }}
+          REPO_URL: ${{ github.server_url }}/${{ github.repository }}
+        run: python3 scanner/.github/workflows/our-rules-scan/common/run.py fetch
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        if: matrix.gate == 'sast'
+        with:
+          python-version: "3.12"
+      - name: "Install Semgrep"
+        if: matrix.gate == 'sast'
+        run: pip install --quiet "semgrep==$SEMGREP_VERSION" pyyaml
+      - name: "Scan all code and history"
+        env:
+          SCAN: ${{ matrix.gate }}
+        run: python3 scanner/.github/workflows/our-rules-scan/common/run.py "$SCAN"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: part-our-${{ matrix.gate }}
+          path: ${{ runner.temp }}/baseline/out
+          if-no-files-found: error
+
+  report:
+    name: "Report"
+    needs: [plan, scan]
+    if: always() && needs.plan.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: "Get the scan scripts, at the commit of this workflow"
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: scanner
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        continue-on-error: true
+        with:
+          pattern: part-our-*
+          path: results
+          merge-multiple: true
+      - name: "Write the run summary"
+        env:
+          PICKED: ${{ needs.plan.outputs.gates }}
+        run: python3 scanner/.github/workflows/our-rules-scan/common/run.py report
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: part-our-summary
+          path: summary.md
+      - name: "Wait until GitHub lists the summary, or the zip misses it"
+        if: always()
+        run: sleep 15
+      - name: "Put all reports in one zip, one folder per gate"
+        if: always()
+        uses: actions/upload-artifact/merge@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: our-rules-scan
+          pattern: part-our-*
+          delete-merged: ${{ needs.scan.result == 'success' }} # after a broken scan the parts stay, "Re-run failed jobs" needs them
