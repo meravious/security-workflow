@@ -1,5 +1,5 @@
 # AIO scan: all five gates in this one file, no other script or rule file. Scans the main branch: current code and every older version.
-# Reports are the full output of the tools, not filtered. Starts by hand only. Findings do not fail the run, a scan that breaks does.
+# Every rule the tools have is on: no rule of our own, a lot of noise. Reports are the full output of the tools, not filtered. Starts by hand only. Findings do not fail the run, a scan that breaks does.
 name: AIO scan
 run-name: "AIO scan: ${{ inputs.gates }}"
 
@@ -49,7 +49,7 @@ jobs:
         run: |
           if ! [[ ${GATES// /} =~ ^(all|(secrets|sast|sca|container|iac)(,(secrets|sast|sca|container|iac))*)$ ]]; then echo "::error::Unknown gate: $GATES"; exit 1; fi
           mkdir -p history reports "$RUNNER_TEMP/tools"
-          echo "RUN=docker run --rm --user $(id -u) -e HOME=/tmp -v $RUNNER_TEMP/tools:/tmp -v $PWD:/scan -w /scan" >> "$GITHUB_ENV"
+          echo "RUN=docker run --rm --user $(id -u) -e HOME=/tmp -v $RUNNER_TEMP/tools:/tmp -v $PWD:/scan -w /scan -e TRIVY_QUIET=true -e TRIVY_TIMEOUT=5h -e TRIVY_SKIP_DIRS=repo.git,reports -e TRIVY_DETECTION_PRIORITY=comprehensive -e TRIVY_INCLUDE_DEPRECATED_CHECKS=true" >> "$GITHUB_ENV"
           git clone -q --bare --single-branch --no-tags "file://$PWD/code" repo.git
           echo '* -export-ignore -export-subst' > repo.git/info/attributes
           for commit in $(git -C repo.git rev-list HEAD); do
@@ -65,42 +65,44 @@ jobs:
           find code history -name .semgrepignore -delete
           chmod -R +x code history   # Semgrep reads a script without a file extension only if it is executable
 
-      - name: "Secrets: Gitleaks, TruffleHog"
+      - name: "Secrets: Gitleaks, TruffleHog, Trivy"
         if: ${{ !cancelled() && (inputs.gates == 'all' || contains(inputs.gates, 'secrets')) }}
         env:
           GITLEAKS_CONFIG_TOML: "[extend]\nuseDefault = true"
         run: |
-          $RUN -e GITLEAKS_CONFIG_TOML "$GITLEAKS" git repo.git --redact --ignore-gitleaks-allow --no-banner --exit-code 0 \
+          $RUN -e GITLEAKS_CONFIG_TOML "$GITLEAKS" git repo.git --redact --ignore-gitleaks-allow --no-banner --exit-code 0 --max-archive-depth 5 \
             --log-opts="--all --full-history --diff-merges=first-parent" --report-format sarif --report-path reports/secrets-gitleaks.sarif
           # The output holds the secret values, so only the place of each secret goes to the report. The online check of a private key can hang
-          $RUN "$TRUFFLEHOG" git file:///scan/repo.git --bare --exclude-detectors=PrivateKey --no-update --fail-on-scan-errors --json > "$RUNNER_TEMP/found.json"
-          $RUN "$TRUFFLEHOG" git file:///scan/repo.git --bare --include-detectors=PrivateKey --no-verification --no-update --fail-on-scan-errors --json >> "$RUNNER_TEMP/found.json"
+          $RUN "$TRUFFLEHOG" git file:///scan/repo.git --bare --exclude-detectors=PrivateKey --no-update --fail-on-scan-errors --no-ignore-tag --allow-verification-overlap --results=verified,unknown,unverified,filtered_unverified --json > "$RUNNER_TEMP/found.json"
+          $RUN "$TRUFFLEHOG" git file:///scan/repo.git --bare --include-detectors=PrivateKey --no-verification --no-update --fail-on-scan-errors --no-ignore-tag --allow-verification-overlap --results=verified,unknown,unverified,filtered_unverified --json >> "$RUNNER_TEMP/found.json"
           jq -s '{version: "2.1.0", runs: [{tool: {driver: {name: "TruffleHog"}}, results: [.[] | select(.DetectorName) | .SourceMetadata.Data.Git as $at | {
             ruleId: .DetectorName, level: (if .Verified then "error" else "warning" end),
             message: {text: "\(.DetectorName) secret\(if .Verified then ", LIVE" else "" end), commit \($at.commit)"},
             locations: [{physicalLocation: {artifactLocation: {uri: $at.file}, region: {startLine: ([$at.line, 1] | max)}}}]}]}]}' \
             "$RUNNER_TEMP/found.json" > reports/secrets-trufflehog.sarif
           rm "$RUNNER_TEMP/found.json"
+          # Trivy skips tests, examples, vendor folders and Markdown unless these are off
+          echo 'disable-allow-rules: [tests, examples, vendor, usr-dirs, locale-dir, markdown, node.js, golang, python, rubygems, wordpress, anaconda-log]' > "$RUNNER_TEMP/tools/secret.yaml"
+          $RUN "$TRIVY" fs --scanners secret --secret-config /tmp/secret.yaml --format sarif --output reports/secrets-trivy.sarif .
 
       - name: "SAST: Semgrep"
         if: ${{ !cancelled() && (inputs.gates == 'all' || contains(inputs.gates, 'sast')) }}
         run: |
           printf 'node_modules/\n*.min.js\n/repo.git/\n/reports/\n' > .semgrepignore   # without this file Semgrep also skips tests
           $RUN "$SEMGREP" semgrep scan --metrics=off --quiet --no-git-ignore --disable-nosem --sarif --output reports/sast-semgrep.sarif \
-            --config p/default --config p/owasp-top-ten --config p/cwe-top-25 --config p/security-audit --config p/command-injection \
-            --config p/sql-injection --config p/xss --config p/findsecbugs --config p/security-code-scan --config p/expressjs .
+            --max-target-bytes 0 --timeout 30 --timeout-threshold 0 --config r/all .   # r/all: every public rule
 
       - name: "SCA: Trivy (vulnerabilities, licences, SBOM)"
         if: ${{ !cancelled() && (inputs.gates == 'all' || contains(inputs.gates, 'sca')) }}
         run: |
           pip=(--file-patterns 'pip:(^|/)requirements[^/]*\.txt$' --file-patterns 'pip:(^|/)requirements/[^/]+\.txt$')
-          $RUN "$TRIVY" fs --quiet --timeout 5h --scanners vuln,license "${pip[@]}" --skip-dirs repo.git --format sarif --output reports/sca-trivy.sarif .
-          $RUN "$TRIVY" fs --quiet --timeout 5h "${pip[@]}" --format cyclonedx --output reports/sca-sbom.cdx.json code
+          $RUN "$TRIVY" fs --scanners vuln,license --license-full --include-dev-deps "${pip[@]}" --format sarif --output reports/sca-trivy.sarif .
+          $RUN "$TRIVY" fs "${pip[@]}" --format cyclonedx --output reports/sca-sbom.cdx.json code
 
       - name: "Container: Trivy (Dockerfiles, and the image of each version)"
         if: ${{ !cancelled() && (inputs.gates == 'all' || contains(inputs.gates, 'container')) }}
         run: |
-          $RUN "$TRIVY" config --quiet --misconfig-scanners dockerfile --skip-dirs repo.git --format sarif --output reports/container-dockerfiles.sarif .
+          $RUN "$TRIVY" config --misconfig-scanners dockerfile --format sarif --output reports/container-dockerfiles.sarif .
           build=$RUNNER_TEMP/build
           find code history -type f \( -iname 'Dockerfile*' -o -iname '*.dockerfile' -o -iname Containerfile \) ! -iname '*.dockerignore' ! -path '*/node_modules/*' -print0 |
             while IFS= read -r -d '' file; do
@@ -110,7 +112,7 @@ jobs:
               # No build output: an old build step can hold a secret value
               if timeout 1h docker build -t aio-scan -f "$build/$path" "$build" &> /dev/null || timeout 1h docker build -t aio-scan -f "$build/$path" "$(dirname "$build/$path")" &> /dev/null; then
                 docker save aio-scan -o "$RUNNER_TEMP/tools/image.tar"
-                $RUN "$TRIVY" image --quiet --timeout 1h --scanners vuln --input /tmp/image.tar --format sarif --output "reports/container-image-${file//\//_}.sarif"
+                $RUN "$TRIVY" image --scanners vuln,secret,misconfig,license --image-config-scanners misconfig,secret --removed-pkgs --input /tmp/image.tar --format sarif --output "reports/container-image-${file//\//_}.sarif"
               else
                 echo "::warning::Did not build, so its image is not scanned: $file"
               fi
@@ -119,7 +121,7 @@ jobs:
       - name: "IaC: Trivy"
         if: ${{ !cancelled() && (inputs.gates == 'all' || contains(inputs.gates, 'iac')) }}
         run: |
-          $RUN "$TRIVY" config --quiet --misconfig-scanners terraform,cloudformation,kubernetes,helm --skip-dirs repo.git --format sarif --output reports/iac-trivy.sarif .
+          $RUN "$TRIVY" config --misconfig-scanners azure-arm,cloudformation,helm,kubernetes,terraform,terraformplan-json,terraformplan-snapshot,ansible --format sarif --output reports/iac-trivy.sarif .
 
       - name: "Summary"
         if: ${{ !cancelled() }}
