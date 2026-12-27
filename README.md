@@ -58,6 +58,14 @@ Type `all` (the default), or one or more gate names separated by commas, for exa
 - Bash: Semgrep has no rules of its own for the four controls, so `semgrep-rules.yml` has them. Input is a script argument, `read` or web request data; for file paths and HTML only web request data counts.
 - Not scanned: Git LFS files, submodules, Bicep, nested blocks in Terraform JSON (`.tf.json`), and files that a tool cannot read. The report names each case under "Not covered".
 
+## All in one file
+
+`aio-scan.yaml` does the five gates in one job, without any other file: copy it to `.github/workflows/` of a repository, or call it like the workflow above.
+
+- The artifact `aio-scan` is one flat zip: `<gate>-<tool>.sarif`, one `container-image-<Dockerfile>.sarif` per built image, `sca-sbom.cdx.json` and `summary.md`.
+- It has the full output of the tools with their own rules: not filtered to the controls, and the same problem in several old versions is listed for each. `history/<commit>/` in a path is an older version.
+- Only in `security-baseline-scan.yaml`: our own rules (bash, Flask `send_file`, IAM admin policy), the CISA KEV filter, the licence lookup, the base image of a Dockerfile that does not build, and the "Not covered" list.
+
 ## Files
 
 All in `.github/workflows/`:
@@ -65,6 +73,7 @@ All in `.github/workflows/`:
 | Path | What it holds |
 |---|---|
 | `security-baseline-scan.yaml` | The jobs, the tool versions and the pinned actions |
+| `aio-scan.yaml` | The five gates in one file, uses none of the folders below |
 | `secrets/` | `scan.py`, `gitleaks.toml` |
 | `sast/` | `scan.py`, `semgrep-rules.yml` |
 | `sca/` | `scan.py`. Trivy brings its own data, so there is no rule file |
