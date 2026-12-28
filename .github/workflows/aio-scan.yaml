@@ -25,10 +25,12 @@ defaults:
     shell: bash
 
 env:
+  # First part of each folder name in the zip: <organization>-<repository>, or <repository> if a user owns it
+  PREFIX: ${{ github.event.repository.owner.type == 'Organization' && format('{0}-{1}', github.repository_owner, github.event.repository.name) || github.event.repository.name }}
   GITLEAKS: ghcr.io/gitleaks/gitleaks@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f # v8.30.1
-  TRUFFLEHOG: ghcr.io/trufflesecurity/trufflehog@sha256:52e67fef4d054ecff5c2ce4b4ae376626d1ef54aa0898b53cac19c25e92e14db # 3.97.9
-  SEMGREP: semgrep/semgrep@sha256:7addb2e70ff1a67e571b3b5ace219c6148b3cb0ba533008a6e1cf5d6ef164402 # 1.190.0
-  TRIVY: ghcr.io/aquasecurity/trivy@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36 # v0.77.0
+  TRUFFLEHOG: ghcr.io/trufflesecurity/trufflehog@sha256:9c7a8325d43a4af2960d3f21d61a08981d8a1bf0542e007efa2e47097e386452 # 3.100.1
+  SEMGREP: semgrep/semgrep@sha256:0c8dfa7aa1ca8c50233ec9110e8cd88d139dedd603d56507493f74c6f4b3e062 # 1.187.0
+  TRIVY: ghcr.io/aquasecurity/trivy@sha256:8f6bb947dbc528902e11f2f5be52f7b519f6a39d5d148f41166f2040499768fb # 0.76.2
 
 jobs:
   scan:
@@ -71,7 +73,7 @@ jobs:
           GITLEAKS_CONFIG_TOML: "[extend]\nuseDefault = true"
         run: |
           $RUN -e GITLEAKS_CONFIG_TOML "$GITLEAKS" git repo.git --redact --ignore-gitleaks-allow --no-banner --exit-code 0 --max-archive-depth 5 \
-            --log-opts="--all --full-history --diff-merges=first-parent" --report-format sarif --report-path reports/secrets-gitleaks.sarif
+            --log-opts="--all --full-history --diff-merges=first-parent" --report-format sarif --report-path reports/gitleaks-secrets.sarif
           # The output holds the secret values, so only the place of each secret goes to the report. The online check of a private key can hang
           $RUN "$TRUFFLEHOG" git file:///scan/repo.git --bare --exclude-detectors=PrivateKey --no-update --fail-on-scan-errors --no-ignore-tag --allow-verification-overlap --results=verified,unknown,unverified,filtered_unverified --json > "$RUNNER_TEMP/found.json"
           $RUN "$TRUFFLEHOG" git file:///scan/repo.git --bare --include-detectors=PrivateKey --no-verification --no-update --fail-on-scan-errors --no-ignore-tag --allow-verification-overlap --results=verified,unknown,unverified,filtered_unverified --json >> "$RUNNER_TEMP/found.json"
@@ -79,30 +81,30 @@ jobs:
             ruleId: .DetectorName, level: (if .Verified then "error" else "warning" end),
             message: {text: "\(.DetectorName) secret\(if .Verified then ", LIVE" else "" end), commit \($at.commit)"},
             locations: [{physicalLocation: {artifactLocation: {uri: $at.file}, region: {startLine: ([$at.line, 1] | max)}}}]}]}]}' \
-            "$RUNNER_TEMP/found.json" > reports/secrets-trufflehog.sarif
+            "$RUNNER_TEMP/found.json" > reports/trufflehog-secrets.sarif
           rm "$RUNNER_TEMP/found.json"
           # Trivy skips tests, examples, vendor folders and Markdown unless these are off
           echo 'disable-allow-rules: [tests, examples, vendor, usr-dirs, locale-dir, markdown, node.js, golang, python, rubygems, wordpress, anaconda-log]' > "$RUNNER_TEMP/tools/secret.yaml"
-          $RUN "$TRIVY" fs --scanners secret --secret-config /tmp/secret.yaml --format sarif --output reports/secrets-trivy.sarif .
+          $RUN "$TRIVY" fs --scanners secret --secret-config /tmp/secret.yaml --format sarif --output reports/trivy-secrets.sarif .
 
       - name: "SAST: Semgrep"
         if: ${{ !cancelled() && (inputs.gates == 'all' || contains(inputs.gates, 'sast')) }}
         run: |
           printf 'node_modules/\n*.min.js\n/repo.git/\n/reports/\n' > .semgrepignore   # without this file Semgrep also skips tests
-          $RUN "$SEMGREP" semgrep scan --metrics=off --quiet --no-git-ignore --disable-nosem --sarif --output reports/sast-semgrep.sarif \
+          $RUN "$SEMGREP" semgrep scan --metrics=off --quiet --no-git-ignore --disable-nosem --sarif --output reports/semgrep-sast.sarif \
             --max-target-bytes 0 --timeout 30 --timeout-threshold 0 --config r/all .   # r/all: every public rule
 
       - name: "SCA: Trivy (vulnerabilities, licences, SBOM)"
         if: ${{ !cancelled() && (inputs.gates == 'all' || contains(inputs.gates, 'sca')) }}
         run: |
           pip=(--file-patterns 'pip:(^|/)requirements[^/]*\.txt$' --file-patterns 'pip:(^|/)requirements/[^/]+\.txt$')
-          $RUN "$TRIVY" fs --scanners vuln,license --license-full --include-dev-deps "${pip[@]}" --format sarif --output reports/sca-trivy.sarif .
-          $RUN "$TRIVY" fs "${pip[@]}" --format cyclonedx --output reports/sca-sbom.cdx.json code
+          $RUN "$TRIVY" fs --scanners vuln,license --license-full --include-dev-deps "${pip[@]}" --format sarif --output reports/trivy-sca.sarif .
+          $RUN "$TRIVY" fs "${pip[@]}" --format cyclonedx --output reports/trivy-sca-sbom.cdx.json code
 
       - name: "Container: Trivy (Dockerfiles, and the image of each version)"
         if: ${{ !cancelled() && (inputs.gates == 'all' || contains(inputs.gates, 'container')) }}
         run: |
-          $RUN "$TRIVY" config --misconfig-scanners dockerfile --format sarif --output reports/container-dockerfiles.sarif .
+          $RUN "$TRIVY" config --misconfig-scanners dockerfile --format sarif --output reports/trivy-container-dockerfiles.sarif .
           build=$RUNNER_TEMP/build
           find code history -type f \( -iname 'Dockerfile*' -o -iname '*.dockerfile' -o -iname Containerfile \) ! -iname '*.dockerignore' ! -path '*/node_modules/*' -print0 |
             while IFS= read -r -d '' file; do
@@ -112,7 +114,7 @@ jobs:
               # No build output: an old build step can hold a secret value
               if timeout 1h docker build -t aio-scan -f "$build/$path" "$build" &> /dev/null || timeout 1h docker build -t aio-scan -f "$build/$path" "$(dirname "$build/$path")" &> /dev/null; then
                 docker save aio-scan -o "$RUNNER_TEMP/tools/image.tar"
-                $RUN "$TRIVY" image --scanners vuln,secret,misconfig,license --image-config-scanners misconfig,secret --removed-pkgs --input /tmp/image.tar --format sarif --output "reports/container-image-${file//\//_}.sarif"
+                $RUN "$TRIVY" image --scanners vuln,secret,misconfig,license --image-config-scanners misconfig,secret --removed-pkgs --input /tmp/image.tar --format sarif --output "reports/trivy-container-image-${file//\//_}.sarif"
               else
                 echo "::warning::Did not build, so its image is not scanned: $file"
               fi
@@ -121,15 +123,18 @@ jobs:
       - name: "IaC: Trivy"
         if: ${{ !cancelled() && (inputs.gates == 'all' || contains(inputs.gates, 'iac')) }}
         run: |
-          $RUN "$TRIVY" config --misconfig-scanners azure-arm,cloudformation,helm,kubernetes,terraform,terraformplan-json,terraformplan-snapshot,ansible --format sarif --output reports/iac-trivy.sarif .
+          $RUN "$TRIVY" config --misconfig-scanners azure-arm,cloudformation,helm,kubernetes,terraform,terraformplan-json,terraformplan-snapshot,ansible --format sarif --output reports/trivy-iac.sarif .
 
       - name: "Summary"
         if: ${{ !cancelled() }}
         run: |
           { echo "# AIO scan: $GITHUB_REPOSITORY"; echo; echo "| Report | Results |"; echo "|---|---|"; } > summary.md
-          for file in reports/*.sarif; do   # lines of code and commit messages can hold a secret value: leave them out
-            jq 'del(.. | .snippet?, .contextRegion?, .fixes?, .commitMessage?, .author?, .email?)' "$file" > clean.json && mv clean.json "$file"
-            echo "| ${file#reports/} | $(jq '[.runs[].results[]?] | length' "$file") |" >> summary.md
+          for file in reports/*; do   # each report is named <tool>-<type of scan>...: move it to its folder
+            name=${file#reports/}; folder=reports/$PREFIX-$(cut -d. -f1 <<< "$name" | cut -d- -f1,2); mkdir -p "$folder"
+            if [[ $name != *.sarif ]]; then mv "$file" "$folder/"; continue; fi
+            # Lines of code and commit messages can hold a secret value: leave them out
+            jq 'del(.. | .snippet?, .contextRegion?, .fixes?, .commitMessage?, .author?, .email?)' "$file" > "$folder/$name"; rm "$file"
+            echo "| ${folder#reports/}/$name | $(jq '[.runs[].results[]?] | length' "$folder/$name") |" >> summary.md
           done
           mv summary.md reports/; cat reports/summary.md >> "$GITHUB_STEP_SUMMARY"
 
@@ -138,4 +143,5 @@ jobs:
         with:
           name: aio-scan
           path: reports
+          include-hidden-files: true   # a repository can be named .github
           if-no-files-found: error

@@ -72,7 +72,7 @@ Type `all` (the default), or one or more gate names separated by commas, for exa
 
 `aio-scan.yaml` does the five gates in one job, without any other file: copy it to `.github/workflows/` of a repository, or call it like the workflow above.
 
-- The artifact `aio-scan` is one flat zip: `<gate>-<tool>.sarif`, one `container-image-<Dockerfile>.sarif` per built image, `sca-sbom.cdx.json` and `summary.md`.
+- The artifact `aio-scan` is one zip with a folder per tool and type of scan: `<organization>-<repository>-<tool>-<type of scan>`, for example `my-org-my-repo-gitleaks-secrets`. If a user owns the repository, the name starts with the repository. `summary.md` is next to the folders.
 - Every public rule of the tools is on, and no rule of ours: Semgrep's whole registry (`r/all`), all Gitleaks and TruffleHog rules, and all Trivy checks, also the deprecated ones, secrets, development dependencies and licence texts. Expect a lot of noise: style rules, and the same problem in several old versions listed for each.
 - The output is not filtered to the controls. `history/<commit>/` in a path is an older version. Terraform admin policies written as JSON are in the `sast` report. For a licence in a source file, the path is in the message.
 - Only in the other two: the filter to the controls, the CISA KEV filter, licences that are not in the lockfile, the base image of a Dockerfile that does not build, old Terraform and Helm code where only another file changed, and the "Not covered" list.
