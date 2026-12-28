@@ -10,12 +10,20 @@ on:
         description: "all, or one or more of: secrets, sast, sca, container, iac (example: secrets,sca)"
         type: string
         default: all
+      live_test:
+        description: "Test the secrets found online (TruffleHog): each is used at its provider. Ask the owner of the secrets first"
+        type: boolean
+        default: false
   workflow_call:
     inputs:
       gates:
         description: "all, or one or more of: secrets, sast, sca, container, iac (example: secrets,sca)"
         type: string
         default: all
+      live_test:
+        description: "Test the secrets found online (TruffleHog): each is used at its provider. Ask the owner of the secrets first"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -51,7 +59,7 @@ jobs:
         run: |
           if ! [[ ${GATES// /} =~ ^(all|(secrets|sast|sca|container|iac)(,(secrets|sast|sca|container|iac))*)$ ]]; then echo "::error::Unknown gate: $GATES"; exit 1; fi
           mkdir -p history reports "$RUNNER_TEMP/tools"
-          echo "RUN=docker run --rm --user $(id -u) -e HOME=/tmp -v $RUNNER_TEMP/tools:/tmp -v $PWD:/scan -w /scan -e TRIVY_QUIET=true -e TRIVY_TIMEOUT=5h -e TRIVY_SKIP_DIRS=repo.git,reports -e TRIVY_DETECTION_PRIORITY=comprehensive -e TRIVY_INCLUDE_DEPRECATED_CHECKS=true" >> "$GITHUB_ENV"
+          echo "RUN=docker run --rm --user $(id -u) -e HOME=/tmp -v $RUNNER_TEMP/tools:/tmp -v $PWD:/scan -w /scan -e TRIVY_QUIET=true -e TRIVY_TIMEOUT=5h -e TRIVY_SKIP_DIRS=repo.git,reports -e TRIVY_DETECTION_PRIORITY=comprehensive -e TRIVY_INCLUDE_DEPRECATED_CHECKS=true -e TRIVY_DISABLE_TELEMETRY=true -e TRIVY_SKIP_VERSION_CHECK=true" >> "$GITHUB_ENV"
           git clone -q --bare --single-branch --no-tags "file://$PWD/code" repo.git
           echo '* -export-ignore -export-subst' > repo.git/info/attributes
           for commit in $(git -C repo.git rev-list HEAD); do
@@ -71,15 +79,16 @@ jobs:
         if: ${{ !cancelled() && (inputs.gates == 'all' || contains(inputs.gates, 'secrets')) }}
         env:
           GITLEAKS_CONFIG_TOML: "[extend]\nuseDefault = true"
+          VERIFY: ${{ inputs.live_test && '--no-no-verification' || '--no-verification' }}   # the first one turns the online test on
         run: |
           $RUN -e GITLEAKS_CONFIG_TOML "$GITLEAKS" git repo.git --redact --ignore-gitleaks-allow --no-banner --exit-code 0 --max-archive-depth 5 \
             --log-opts="--all --full-history --diff-merges=first-parent" --report-format sarif --report-path reports/gitleaks-secrets.sarif
           # The output holds the secret values, so only the place of each secret goes to the report. The online check of a private key can hang
-          $RUN "$TRUFFLEHOG" git file:///scan/repo.git --bare --exclude-detectors=PrivateKey --no-update --fail-on-scan-errors --no-ignore-tag --allow-verification-overlap --results=verified,unknown,unverified,filtered_unverified --json > "$RUNNER_TEMP/found.json"
+          $RUN "$TRUFFLEHOG" git file:///scan/repo.git --bare --exclude-detectors=PrivateKey "$VERIFY" --no-update --fail-on-scan-errors --no-ignore-tag --allow-verification-overlap --results=verified,unknown,unverified,filtered_unverified --json > "$RUNNER_TEMP/found.json"
           $RUN "$TRUFFLEHOG" git file:///scan/repo.git --bare --include-detectors=PrivateKey --no-verification --no-update --fail-on-scan-errors --no-ignore-tag --allow-verification-overlap --results=verified,unknown,unverified,filtered_unverified --json >> "$RUNNER_TEMP/found.json"
-          jq -s '{version: "2.1.0", runs: [{tool: {driver: {name: "TruffleHog"}}, results: [.[] | select(.DetectorName) | .SourceMetadata.Data.Git as $at | {
+          jq -s --arg verify "$VERIFY" '{version: "2.1.0", runs: [{tool: {driver: {name: "TruffleHog"}}, results: [.[] | select(.DetectorName) | .SourceMetadata.Data.Git as $at | {
             ruleId: .DetectorName, level: (if .Verified then "error" else "warning" end),
-            message: {text: "\(.DetectorName) secret\(if .Verified then ", LIVE" else "" end), commit \($at.commit)"},
+            message: {text: "\(.DetectorName) secret\(if .Verified then ", LIVE" elif $verify == "--no-verification" or .DetectorName == "PrivateKey" then ", not tested online" else "" end), commit \($at.commit)"},
             locations: [{physicalLocation: {artifactLocation: {uri: $at.file}, region: {startLine: ([$at.line, 1] | max)}}}]}]}]}' \
             "$RUNNER_TEMP/found.json" > reports/trufflehog-secrets.sarif
           rm "$RUNNER_TEMP/found.json"
@@ -91,7 +100,7 @@ jobs:
         if: ${{ !cancelled() && (inputs.gates == 'all' || contains(inputs.gates, 'sast')) }}
         run: |
           printf 'node_modules/\n*.min.js\n/repo.git/\n/reports/\n' > .semgrepignore   # without this file Semgrep also skips tests
-          $RUN "$SEMGREP" semgrep scan --metrics=off --quiet --no-git-ignore --disable-nosem --sarif --output reports/semgrep-sast.sarif \
+          $RUN "$SEMGREP" semgrep scan --metrics=off --disable-version-check --quiet --no-git-ignore --disable-nosem --sarif --output reports/semgrep-sast.sarif \
             --max-target-bytes 0 --timeout 30 --timeout-threshold 0 --config r/all .   # r/all: every public rule
 
       - name: "SCA: Trivy (vulnerabilities, licences, SBOM)"
