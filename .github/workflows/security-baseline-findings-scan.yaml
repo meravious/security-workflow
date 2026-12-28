@@ -69,24 +69,21 @@ jobs:
     runs-on: ubuntu-26.04
     timeout-minutes: 350
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.event.repository.default_branch }}
-          fetch-depth: 0
-          path: code
-          persist-credentials: false
-
-      - name: "Prepare: code/ is the current code, history/<commit>/ the older versions of each file"
+      - name: "Prepare: repo.git has all branches, code/ is the current code, history/<commit>/ the older versions of each file"
         env:
           GATES: ${{ inputs.gates }}
+          TOKEN: ${{ github.token }}   # only this step has it, and git does not save it
         run: |
           if ! [[ ${GATES// /} =~ ^(all|(secrets|sast|sca|container|iac)(,(secrets|sast|sca|container|iac))*)$ ]]; then echo "::error::Unknown gate: $GATES"; exit 1; fi
-          mkdir -p history reports "$RUNNER_TEMP/tools"
+          mkdir -p code history reports "$RUNNER_TEMP/tools"
           echo "DATE=$(date -u +%F)" >> "$GITHUB_ENV"
           echo "RUN=docker run --rm --user $(id -u) -e HOME=/tmp -v $RUNNER_TEMP/tools:/tmp -v $PWD:/scan -w /scan -e TRIVY_QUIET=true -e TRIVY_TIMEOUT=5h -e TRIVY_SKIP_DIRS=repo.git,reports -e TRIVY_DETECTION_PRIORITY=comprehensive -e TRIVY_INCLUDE_DEPRECATED_CHECKS=true -e TRIVY_DISABLE_TELEMETRY=true -e TRIVY_SKIP_VERSION_CHECK=true" >> "$GITHUB_ENV"
-          git clone -q --bare --single-branch --no-tags "file://$PWD/code" repo.git
-          git -C repo.git fetch -q --no-tags "file://$PWD/code" '+refs/remotes/origin/*:refs/remotes/origin/*'   # the other branches: only Gitleaks and TruffleHog read them
-          echo '* -export-ignore -export-subst' > repo.git/info/attributes
+          # Not actions/checkout: it fails if a folder is a Git repository without .gitmodules. Only Gitleaks and TruffleHog read the other branches
+          # shellcheck disable=SC2016  # git fills in $TOKEN
+          login='!f() { echo username=x-access-token; echo "password=$TOKEN"; }; f'; tries=0
+          until git -c credential.helper= -c credential.helper="$login" clone -q --bare --no-tags "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" repo.git; do ((++tries < 3)); sleep 10; done
+          echo '* -export-ignore -export-subst -filter' > repo.git/info/attributes   # -filter: no Git LFS downloads
+          git -C repo.git archive HEAD | tar -x -C code
           for commit in $(git -C repo.git rev-list HEAD); do
             mkdir "history/${commit::12}"
             # shellcheck disable=SC2016  # the inner bash fills in $0 and $@
