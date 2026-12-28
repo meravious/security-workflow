@@ -10,7 +10,7 @@ There are three versions. Each stands alone: one YAML file, and one folder with 
 |---|---|---|
 | `our-rules-scan.yaml` | Our own rule files for Gitleaks, Semgrep and Trivy, and the Semgrep packs | `our-rules-scan/` |
 | `public-rules-scan.yaml` | Public rules only, chosen by the descriptions of the gate pages | `public-rules-scan/` |
-| `aio-scan.yaml` | Every public rule of the tools, not filtered | None: all in the YAML file |
+| `security-baseline-findings-scan.yaml` | Every public rule of the tools, not filtered | None: all in the YAML file |
 
 | Gate | Tools |
 |---|---|
@@ -22,7 +22,7 @@ There are three versions. Each stands alone: one YAML file, and one folder with 
 
 ## Use it in another repository
 
-Add this file as `.github/workflows/public-rules-scan.yaml` on the default branch. For another version, replace `public-rules-scan` with `our-rules-scan` or `aio-scan`:
+Add this file as `.github/workflows/public-rules-scan.yaml` on the default branch. For another version, replace `public-rules-scan` with `our-rules-scan` or `security-baseline-findings-scan`:
 
 ```yaml
 name: Public rules scan
@@ -70,7 +70,7 @@ Type `all` (the default), or one or more gate names separated by commas, for exa
 
 ## All in one file
 
-`aio-scan.yaml` does the five gates in one file, without any other file: copy it to `.github/workflows/` of a repository, or call it like the workflow above.
+`security-baseline-findings-scan.yaml` does the five gates in one file, without any other file: copy it to `.github/workflows/` of a repository, or call it like the workflow above.
 
 - The artifact is one zip, `<organization>_<repository>`, with a folder per tool and type of scan: `<organization>_<repository>_<tool>_<type of scan>`, for example `my-org_my-repo_gitleaks_secrets`. If a user owns the repository, both names start with the repository. `summary.md` is next to the folders.
 - Before any tool runs, the job `Verify the tools` checks the SHA of every tool image, and the signature (with cosign) of the two tools whose makers sign: Trivy (its image) and TruffleHog (its release: the program in the image must be the same). Gitleaks and Semgrep do not sign their images, so for them it is the SHA only. If a check fails, the scan does not start.
@@ -87,7 +87,7 @@ All in `.github/workflows/`:
 | Path | What it holds |
 |---|---|
 | `our-rules-scan.yaml`, `public-rules-scan.yaml` | The jobs, the tool versions, the pinned actions and the public Semgrep rules |
-| `aio-scan.yaml` | The five gates in one file |
+| `security-baseline-findings-scan.yaml` | The five gates in one file |
 | `our-rules-scan/`, `public-rules-scan/` | A folder per gate with its script (`scan.py`), and `common/` with what the gates share |
 | `our-rules-scan/secrets/gitleaks.toml`, `sast/semgrep-rules.yml`, `iac/gate_iam_admin.rego` | Our own rules |
 
