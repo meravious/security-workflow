@@ -33,7 +33,7 @@ defaults:
     shell: bash
 
 env:
-  # Name of the zip, and first part of each folder name in it: <organization>_<repository>, or <repository> if a user owns it
+  # First part of the zip name (the date of the scan comes after it) and of each folder name in it: <organization>_<repository>, or <repository> if a user owns it
   PREFIX: ${{ github.event.repository.owner.type == 'Organization' && format('{0}_{1}', github.repository_owner, github.event.repository.name) || github.event.repository.name }}
   GITLEAKS: ghcr.io/gitleaks/gitleaks@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f # v8.30.1
   TRUFFLEHOG: ghcr.io/trufflesecurity/trufflehog@sha256:9c7a8325d43a4af2960d3f21d61a08981d8a1bf0542e007efa2e47097e386452 # 3.100.1
@@ -82,6 +82,7 @@ jobs:
         run: |
           if ! [[ ${GATES// /} =~ ^(all|(secrets|sast|sca|container|iac)(,(secrets|sast|sca|container|iac))*)$ ]]; then echo "::error::Unknown gate: $GATES"; exit 1; fi
           mkdir -p history reports "$RUNNER_TEMP/tools"
+          echo "DATE=$(date -u +%F)" >> "$GITHUB_ENV"
           echo "RUN=docker run --rm --user $(id -u) -e HOME=/tmp -v $RUNNER_TEMP/tools:/tmp -v $PWD:/scan -w /scan -e TRIVY_QUIET=true -e TRIVY_TIMEOUT=5h -e TRIVY_SKIP_DIRS=repo.git,reports -e TRIVY_DETECTION_PRIORITY=comprehensive -e TRIVY_INCLUDE_DEPRECATED_CHECKS=true -e TRIVY_DISABLE_TELEMETRY=true -e TRIVY_SKIP_VERSION_CHECK=true" >> "$GITHUB_ENV"
           git clone -q --bare --single-branch --no-tags "file://$PWD/code" repo.git
           echo '* -export-ignore -export-subst' > repo.git/info/attributes
@@ -178,7 +179,7 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() }}
         with:
-          name: ${{ env.PREFIX }}
+          name: ${{ env.PREFIX }}_${{ env.DATE }}
           path: reports
           include-hidden-files: true   # a repository can be named .github
           if-no-files-found: error
