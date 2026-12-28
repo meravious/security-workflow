@@ -11,7 +11,7 @@ on:
         type: string
         default: all
       live_test:
-        description: "Test the secrets found online (TruffleHog): each is used at its provider. Ask the owner of the secrets first"
+        description: "Test the secrets found online (TruffleHog): each is used at its provider"
         type: boolean
         default: false
   workflow_call:
@@ -21,7 +21,7 @@ on:
         type: string
         default: all
       live_test:
-        description: "Test the secrets found online (TruffleHog): each is used at its provider. Ask the owner of the secrets first"
+        description: "Test the secrets found online (TruffleHog): each is used at its provider"
         type: boolean
         default: false
 
@@ -44,7 +44,7 @@ env:
 jobs:
   verify:   # if this fails, the scan does not start
     name: "Verify the tools"
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 15
     steps:
       - name: "SHA of every tool, and its signature if the maker signs it"
@@ -66,7 +66,7 @@ jobs:
   scan:
     name: "AIO scan"
     needs: verify
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 350
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -143,8 +143,13 @@ jobs:
               commit=HEAD; path=${file#code/}
               if [[ $file == history/* ]]; then commit=$(cut -d/ -f2 <<< "$file"); path=${file#history/*/}; fi
               rm -rf "$build"; mkdir "$build"; git -C repo.git archive "$commit" | tar -x -C "$build"
-              # No build output: an old build step can hold a secret value
-              if timeout 1h docker build -t aio-scan -f "$build/$path" "$build" &> /dev/null || timeout 1h docker build -t aio-scan -f "$build/$path" "$(dirname "$build/$path")" &> /dev/null; then
+              built=
+              for context in "$build" "$(dirname "$build/$path")" "$build" "$(dirname "$build/$path")"; do   # each one twice: a download can fail
+                # No build output: an old build step can hold a secret value
+                if timeout 1h docker build -t aio-scan -f "$build/$path" "$context" &> /dev/null; then built=yes; break; fi
+                sleep 5
+              done
+              if [[ $built ]]; then
                 docker save aio-scan -o "$RUNNER_TEMP/tools/image.tar"
                 $RUN "$TRIVY" image --scanners vuln,secret,misconfig,license --image-config-scanners misconfig,secret --removed-pkgs --input /tmp/image.tar --format sarif --output "reports/trivy_container-image-${file//\//_}.sarif"
               else
