@@ -33,16 +33,39 @@ defaults:
     shell: bash
 
 env:
-  # Name of the zip, and first part of each folder name in it: <organization>-<repository>, or <repository> if a user owns it
-  PREFIX: ${{ github.event.repository.owner.type == 'Organization' && format('{0}-{1}', github.repository_owner, github.event.repository.name) || github.event.repository.name }}
+  # Name of the zip, and first part of each folder name in it: <organization>_<repository>, or <repository> if a user owns it
+  PREFIX: ${{ github.event.repository.owner.type == 'Organization' && format('{0}_{1}', github.repository_owner, github.event.repository.name) || github.event.repository.name }}
   GITLEAKS: ghcr.io/gitleaks/gitleaks@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f # v8.30.1
   TRUFFLEHOG: ghcr.io/trufflesecurity/trufflehog@sha256:9c7a8325d43a4af2960d3f21d61a08981d8a1bf0542e007efa2e47097e386452 # 3.100.1
   SEMGREP: semgrep/semgrep@sha256:0c8dfa7aa1ca8c50233ec9110e8cd88d139dedd603d56507493f74c6f4b3e062 # 1.187.0
   TRIVY: ghcr.io/aquasecurity/trivy@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36 # 0.77.0
+  COSIGN: ghcr.io/sigstore/cosign/cosign@sha256:7d08ec40d6f6fd9ced81a498c367ee6d4dd90d73218f58a791f78661bdbef769 # v3.1.6
 
 jobs:
+  verify:   # if this fails, the scan does not start
+    name: "Verify the tools"
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: "SHA of every tool, and its signature if the maker signs it"
+        run: |
+          # Docker refuses an image that does not match the SHA in its name. Gitleaks and Semgrep do not sign their images: SHA only
+          for image in "$COSIGN" "$GITLEAKS" "$TRUFFLEHOG" "$SEMGREP" "$TRIVY"; do docker pull -q "$image"; done
+          signed_by() {   # signed by a release workflow of the repository $1
+            docker run --rm -v "$PWD:/files:ro" -w /files "$COSIGN" "${@:2}" --certificate-oidc-issuer https://token.actions.githubusercontent.com --certificate-identity-regexp "^https://github\.com/$1/\.github/workflows/[^@]+@refs/tags/v" > /dev/null
+          }
+          signed_by aquasecurity/trivy verify "$TRIVY"
+          # TruffleHog signs the checksums of its release, not the image: the program in the image must be the one of the signed release
+          version=$(docker image inspect -f '{{index .Config.Labels "org.opencontainers.image.version"}}' "$TRUFFLEHOG"); file=trufflehog_$version
+          curl -sfL --retry 3 --remote-name-all "https://github.com/trufflesecurity/trufflehog/releases/download/v$version/$file"_{checksums.txt,checksums.txt.sig,checksums.txt.pem,linux_amd64.tar.gz}
+          signed_by trufflesecurity/trufflehog verify-blob --certificate "${file}_checksums.txt.pem" --signature "${file}_checksums.txt.sig" "${file}_checksums.txt"
+          sha256sum --ignore-missing -c "${file}_checksums.txt"
+          container=$(docker create "$TRUFFLEHOG"); docker cp -q "$container:/usr/bin/trufflehog" program; docker rm "$container" > /dev/null
+          tar -xzOf "${file}_linux_amd64.tar.gz" trufflehog | cmp - program
+
   scan:
     name: "AIO scan"
+    needs: verify
     runs-on: ubuntu-latest
     timeout-minutes: 350
     steps:
@@ -82,7 +105,7 @@ jobs:
           VERIFY: ${{ inputs.live_test && '--no-no-verification' || '--no-verification' }}   # the first one turns the online test on
         run: |
           $RUN -e GITLEAKS_CONFIG_TOML "$GITLEAKS" git repo.git --redact --ignore-gitleaks-allow --no-banner --exit-code 0 --max-archive-depth 5 \
-            --log-opts="--all --full-history --diff-merges=first-parent" --report-format sarif --report-path reports/gitleaks-secrets.sarif
+            --log-opts="--all --full-history --diff-merges=first-parent" --report-format sarif --report-path reports/gitleaks_secrets.sarif
           # The output holds the secret values, so only the place of each secret goes to the report. The online check of a private key can hang
           $RUN "$TRUFFLEHOG" git file:///scan/repo.git --bare --exclude-detectors=PrivateKey "$VERIFY" --no-update --fail-on-scan-errors --no-ignore-tag --allow-verification-overlap --results=verified,unknown,unverified,filtered_unverified --json > "$RUNNER_TEMP/found.json"
           $RUN "$TRUFFLEHOG" git file:///scan/repo.git --bare --include-detectors=PrivateKey --no-verification --no-update --fail-on-scan-errors --no-ignore-tag --allow-verification-overlap --results=verified,unknown,unverified,filtered_unverified --json >> "$RUNNER_TEMP/found.json"
@@ -90,30 +113,30 @@ jobs:
             ruleId: .DetectorName, level: (if .Verified then "error" else "warning" end),
             message: {text: "\(.DetectorName) secret\(if .Verified then ", LIVE" elif $verify == "--no-verification" or .DetectorName == "PrivateKey" then ", not tested online" else "" end), commit \($at.commit)"},
             locations: [{physicalLocation: {artifactLocation: {uri: $at.file}, region: {startLine: ([$at.line, 1] | max)}}}]}]}]}' \
-            "$RUNNER_TEMP/found.json" > reports/trufflehog-secrets.sarif
+            "$RUNNER_TEMP/found.json" > reports/trufflehog_secrets.sarif
           rm "$RUNNER_TEMP/found.json"
           # Trivy skips tests, examples, vendor folders and Markdown unless these are off
           echo 'disable-allow-rules: [tests, examples, vendor, usr-dirs, locale-dir, markdown, node.js, golang, python, rubygems, wordpress, anaconda-log]' > "$RUNNER_TEMP/tools/secret.yaml"
-          $RUN "$TRIVY" fs --scanners secret --secret-config /tmp/secret.yaml --format sarif --output reports/trivy-secrets.sarif .
+          $RUN "$TRIVY" fs --scanners secret --secret-config /tmp/secret.yaml --format sarif --output reports/trivy_secrets.sarif .
 
       - name: "SAST: Semgrep"
         if: ${{ !cancelled() && (inputs.gates == 'all' || contains(inputs.gates, 'sast')) }}
         run: |
           printf 'node_modules/\n*.min.js\n/repo.git/\n/reports/\n' > .semgrepignore   # without this file Semgrep also skips tests
-          $RUN "$SEMGREP" semgrep scan --metrics=off --disable-version-check --quiet --no-git-ignore --disable-nosem --sarif --output reports/semgrep-sast.sarif \
+          $RUN "$SEMGREP" semgrep scan --metrics=off --disable-version-check --quiet --no-git-ignore --disable-nosem --sarif --output reports/semgrep_sast.sarif \
             --max-target-bytes 0 --timeout 30 --timeout-threshold 0 --config r/all .   # r/all: every public rule
 
       - name: "SCA: Trivy (vulnerabilities, licences, SBOM)"
         if: ${{ !cancelled() && (inputs.gates == 'all' || contains(inputs.gates, 'sca')) }}
         run: |
           pip=(--file-patterns 'pip:(^|/)requirements[^/]*\.txt$' --file-patterns 'pip:(^|/)requirements/[^/]+\.txt$')
-          $RUN "$TRIVY" fs --scanners vuln,license --license-full --include-dev-deps "${pip[@]}" --format sarif --output reports/trivy-sca.sarif .
-          $RUN "$TRIVY" fs "${pip[@]}" --format cyclonedx --output reports/trivy-sca-sbom.cdx.json code
+          $RUN "$TRIVY" fs --scanners vuln,license --license-full --include-dev-deps "${pip[@]}" --format sarif --output reports/trivy_sca.sarif .
+          $RUN "$TRIVY" fs "${pip[@]}" --format cyclonedx --output reports/trivy_sca-sbom.cdx.json code
 
       - name: "Container: Trivy (Dockerfiles, and the image of each version)"
         if: ${{ !cancelled() && (inputs.gates == 'all' || contains(inputs.gates, 'container')) }}
         run: |
-          $RUN "$TRIVY" config --misconfig-scanners dockerfile --format sarif --output reports/trivy-container-dockerfiles.sarif .
+          $RUN "$TRIVY" config --misconfig-scanners dockerfile --format sarif --output reports/trivy_container-dockerfiles.sarif .
           build=$RUNNER_TEMP/build
           find code history -type f \( -iname 'Dockerfile*' -o -iname '*.dockerfile' -o -iname Containerfile \) ! -iname '*.dockerignore' ! -path '*/node_modules/*' -print0 |
             while IFS= read -r -d '' file; do
@@ -123,7 +146,7 @@ jobs:
               # No build output: an old build step can hold a secret value
               if timeout 1h docker build -t aio-scan -f "$build/$path" "$build" &> /dev/null || timeout 1h docker build -t aio-scan -f "$build/$path" "$(dirname "$build/$path")" &> /dev/null; then
                 docker save aio-scan -o "$RUNNER_TEMP/tools/image.tar"
-                $RUN "$TRIVY" image --scanners vuln,secret,misconfig,license --image-config-scanners misconfig,secret --removed-pkgs --input /tmp/image.tar --format sarif --output "reports/trivy-container-image-${file//\//_}.sarif"
+                $RUN "$TRIVY" image --scanners vuln,secret,misconfig,license --image-config-scanners misconfig,secret --removed-pkgs --input /tmp/image.tar --format sarif --output "reports/trivy_container-image-${file//\//_}.sarif"
               else
                 echo "::warning::Did not build, so its image is not scanned: $file"
               fi
@@ -132,14 +155,14 @@ jobs:
       - name: "IaC: Trivy"
         if: ${{ !cancelled() && (inputs.gates == 'all' || contains(inputs.gates, 'iac')) }}
         run: |
-          $RUN "$TRIVY" config --misconfig-scanners azure-arm,cloudformation,helm,kubernetes,terraform,terraformplan-json,terraformplan-snapshot,ansible --format sarif --output reports/trivy-iac.sarif .
+          $RUN "$TRIVY" config --misconfig-scanners azure-arm,cloudformation,helm,kubernetes,terraform,terraformplan-json,terraformplan-snapshot,ansible --format sarif --output reports/trivy_iac.sarif .
 
       - name: "Summary"
         if: ${{ !cancelled() }}
         run: |
           { echo "# AIO scan: $GITHUB_REPOSITORY"; echo; echo "| Report | Results |"; echo "|---|---|"; } > summary.md
-          for file in reports/*; do   # each report is named <tool>-<type of scan>...: move it to its folder
-            name=${file#reports/}; folder=reports/$PREFIX-$(cut -d. -f1 <<< "$name" | cut -d- -f1,2); mkdir -p "$folder"
+          for file in reports/*; do   # each report is named <tool>_<type of scan>...: move it to its folder
+            name=${file#reports/}; folder=reports/${PREFIX}_${name%%[.-]*}; mkdir -p "$folder"
             if [[ $name != *.sarif ]]; then mv "$file" "$folder/"; continue; fi
             # Lines of code and commit messages can hold a secret value: leave them out
             jq 'del(.. | .snippet?, .contextRegion?, .fixes?, .commitMessage?, .author?, .email?)' "$file" > "$folder/$name"; rm "$file"
