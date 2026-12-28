@@ -145,15 +145,15 @@ jobs:
               rm -rf "$build"; mkdir "$build"; git -C repo.git archive "$commit" | tar -x -C "$build"
               built=
               for context in "$build" "$(dirname "$build/$path")" "$build" "$(dirname "$build/$path")"; do   # each one twice: a download can fail
-                # No build output: an old build step can hold a secret value
-                if timeout 1h docker build -t aio-scan -f "$build/$path" "$context" &> /dev/null; then built=yes; break; fi
+                # The build output stays on the runner: an old build step can hold a secret value
+                if timeout 1h docker build -t aio-scan -f "$build/$path" "$context" &> "$build.log"; then built=yes; break; fi
                 sleep 5
               done
               if [[ $built ]]; then
                 docker save aio-scan -o "$RUNNER_TEMP/tools/image.tar"
                 $RUN "$TRIVY" image --scanners vuln,secret,misconfig,license --image-config-scanners misconfig,secret --removed-pkgs --input /tmp/image.tar --format sarif --output "reports/trivy_container-image-${file//\//_}.sarif"
               else
-                echo "::warning::Did not build, so its image is not scanned: $file"
+                echo "::warning::Did not build, so its image is not scanned: $file ($(grep -oE 'status [0-9]+|exit code: [0-9]+|no such host|not found|toomanyrequests|denied|timeout' "$build.log" | tail -1 || echo unknown))"
               fi
             done
 
