@@ -79,7 +79,7 @@ Type `all` (the default), or one or more gate names separated by commas, for exa
 - `live_test` (off by default) tests each secret found at its provider, and marks a working one `LIVE` in the TruffleHog report. This uses the secret from the runner. Private keys are never tested. To offer the choice in a calling workflow, add a `live_test` input of `type: boolean` and pass it on under `with:`.
 - Trivy's usage data and the version checks of Trivy and Semgrep are off.
 - Every public rule of the tools is on, and no rule of ours: Semgrep's whole registry (`r/all`), all Gitleaks and TruffleHog rules, and all Trivy checks, also the deprecated ones, secrets, development dependencies and licence texts. Expect a lot of noise, such as style rules.
-- The output is not filtered to the controls. `code/` in a path is the current code. A secret from Git is at `history/<branch>-<commit>/<file>`: the commit that brought it, and a branch that has it (the current branch if it can, `/` in a branch name becomes `_`). Terraform admin policies written as JSON are in the `sast` report. For a licence in a source file, the path is in the message.
+- The output is not filtered to the controls. A path is the path in the repository. A secret from Git is at `history/<branch>-<commit>/<file>`: the commit that brought it, and a branch that has it (the current branch if it can, `/` in a branch name becomes `_`). Terraform admin policies written as JSON are in the `sast` report. For a licence in a source file, the path is in the message.
 - Only in the other two: the filter to the controls, the CISA KEV filter, licences that are not in the lockfile, the base image of a Dockerfile that does not build, findings in old commits other than secrets, and the "Not covered" list.
 
 ## Files

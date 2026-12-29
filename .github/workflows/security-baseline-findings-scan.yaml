@@ -76,7 +76,7 @@ jobs:
         run: |
           if ! [[ ${GATES// /} =~ ^(all|(secrets|sast|sca|container|iac)(,(secrets|sast|sca|container|iac))*)$ ]]; then echo "::error::Unknown gate: $GATES"; exit 1; fi
           mkdir -p code reports "$RUNNER_TEMP/tools"; echo "DATE=$(date -u +%F)" >> "$GITHUB_ENV"
-          echo "RUN=docker run --rm --user $(id -u) -e HOME=/tmp -v $RUNNER_TEMP/tools:/tmp -v $PWD:/scan -w /scan -e TRIVY_QUIET=true -e TRIVY_TIMEOUT=5h -e TRIVY_SKIP_DIRS=repo.git,reports -e TRIVY_DETECTION_PRIORITY=comprehensive -e TRIVY_INCLUDE_DEPRECATED_CHECKS=true -e TRIVY_DISABLE_TELEMETRY=true -e TRIVY_SKIP_VERSION_CHECK=true" >> "$GITHUB_ENV"
+          echo "RUN=docker run --rm --user $(id -u) -e HOME=/tmp -v $RUNNER_TEMP/tools:/tmp -v $PWD:/scan -w /scan -e TRIVY_QUIET=true -e TRIVY_TIMEOUT=5h -e TRIVY_DETECTION_PRIORITY=comprehensive -e TRIVY_INCLUDE_DEPRECATED_CHECKS=true -e TRIVY_DISABLE_TELEMETRY=true -e TRIVY_SKIP_VERSION_CHECK=true" >> "$GITHUB_ENV"
           # Not actions/checkout: it fails if a folder is a Git repository without .gitmodules. Only the secret scans read the other branches
           # shellcheck disable=SC2016  # git fills in $TOKEN
           login='!f() { echo username=x-access-token; echo "password=$TOKEN"; }; f'; tries=0
@@ -119,26 +119,27 @@ jobs:
           find history -type f -exec bash -c 'for file; do if cmp -s "$file" "code/${file#history/*/}"; then rm "$file"; fi; done' _ {} +; find history -type l -delete
           # Trivy skips tests, examples, vendor folders and Markdown unless these are off
           echo 'disable-allow-rules: [tests, examples, vendor, usr-dirs, locale-dir, markdown, node.js, golang, python, rubygems, wordpress, anaconda-log]' > "$RUNNER_TEMP/tools/secret.yaml"
-          $RUN "$TRIVY" fs --scanners secret --secret-config /tmp/secret.yaml --format sarif --output reports/trivy_secrets.sarif .
+          $RUN "$TRIVY" fs --scanners secret --secret-config /tmp/secret.yaml --skip-dirs repo.git,reports --format sarif --output reports/trivy_secrets.sarif .
+          sed -i -E 's#("uri": "|"text": "(Artifact: )?)code/#\1#' reports/trivy_secrets.sarif   # the paths of the repository, as in the other reports
 
       - name: "SAST: Semgrep"
         if: ${{ !cancelled() && (inputs.gates == 'all' || contains(inputs.gates, 'sast')) }}
         run: |
-          printf 'node_modules/\n*.min.js\n/repo.git/\n/reports/\n' > .semgrepignore   # without this file Semgrep also skips tests
-          $RUN "$SEMGREP" semgrep scan --metrics=off --disable-version-check --quiet --no-git-ignore --disable-nosem --sarif --output reports/semgrep_sast.sarif \
+          printf 'node_modules/\n*.min.js\n/.semgrepignore\n' > code/.semgrepignore   # without this file Semgrep also skips tests
+          $RUN -w /scan/code "$SEMGREP" semgrep scan --metrics=off --disable-version-check --quiet --no-git-ignore --disable-nosem --sarif --output ../reports/semgrep_sast.sarif \
             --max-target-bytes 0 --timeout 30 --timeout-threshold 0 --config r/all .   # r/all: every public rule
 
       - name: "SCA: Trivy (vulnerabilities, licences, SBOM)"
         if: ${{ !cancelled() && (inputs.gates == 'all' || contains(inputs.gates, 'sca')) }}
         run: |
           pip=(--file-patterns 'pip:(^|/)requirements[^/]*\.txt$' --file-patterns 'pip:(^|/)requirements/[^/]+\.txt$')
-          $RUN "$TRIVY" fs --scanners vuln,license --license-full --include-dev-deps "${pip[@]}" --format sarif --output reports/trivy_sca.sarif .
+          $RUN "$TRIVY" fs --scanners vuln,license --license-full --include-dev-deps "${pip[@]}" --format sarif --output reports/trivy_sca.sarif code
           $RUN "$TRIVY" fs "${pip[@]}" --format cyclonedx --output reports/trivy_sca-sbom.cdx.json code
 
       - name: "Container: Trivy (Dockerfiles, and their images)"
         if: ${{ !cancelled() && (inputs.gates == 'all' || contains(inputs.gates, 'container')) }}
         run: |
-          $RUN "$TRIVY" config --misconfig-scanners dockerfile --format sarif --output reports/trivy_container-dockerfiles.sarif .
+          $RUN "$TRIVY" config --misconfig-scanners dockerfile --format sarif --output reports/trivy_container-dockerfiles.sarif code
           build=$RUNNER_TEMP/build
           find code -type f \( -iname 'Dockerfile*' -o -iname '*.dockerfile' -o -iname Containerfile \) ! -iname '*.dockerignore' ! -path '*/node_modules/*' -print0 |
             while IFS= read -r -d '' file; do
@@ -150,16 +151,16 @@ jobs:
               done
               if [[ $built ]]; then
                 docker save baseline-findings-scan -o "$RUNNER_TEMP/tools/image.tar"
-                $RUN "$TRIVY" image --scanners vuln,secret,misconfig,license --image-config-scanners misconfig,secret --removed-pkgs --input /tmp/image.tar --format sarif --output "reports/trivy_container-image-${file//\//_}.sarif"
+                $RUN "$TRIVY" image --scanners vuln,secret,misconfig,license --image-config-scanners misconfig,secret --removed-pkgs --input /tmp/image.tar --format sarif --output "reports/trivy_container-image-${path//\//_}.sarif"
               else
-                echo "::warning::Did not build, so its image is not scanned: $file ($(grep -oE 'status [0-9]+|exit code: [0-9]+|no such host|not found|toomanyrequests|denied|timeout' "$build.log" | tail -1 || echo unknown))"
+                echo "::warning::Did not build, so its image is not scanned: $path ($(grep -oE 'status [0-9]+|exit code: [0-9]+|no such host|not found|toomanyrequests|denied|timeout' "$build.log" | tail -1 || echo unknown))"
               fi
             done
 
       - name: "IaC: Trivy"
         if: ${{ !cancelled() && (inputs.gates == 'all' || contains(inputs.gates, 'iac')) }}
         run: |
-          $RUN "$TRIVY" config --misconfig-scanners azure-arm,cloudformation,helm,kubernetes,terraform,terraformplan-json,terraformplan-snapshot,ansible --format sarif --output reports/trivy_iac.sarif .
+          $RUN "$TRIVY" config --misconfig-scanners azure-arm,cloudformation,helm,kubernetes,terraform,terraformplan-json,terraformplan-snapshot,ansible --format sarif --output reports/trivy_iac.sarif code
 
       - name: "Summary"
         if: ${{ !cancelled() }}
