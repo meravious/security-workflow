@@ -164,13 +164,19 @@ jobs:
       - name: "Summary"
         if: ${{ !cancelled() }}
         run: |
-          { echo "# Security Baseline Findings Scan: $GITHUB_REPOSITORY"; echo; echo "| Report | Results |"; echo "|---|---|"; } > summary.md
+          { echo "# Security Baseline Findings Scan: $GITHUB_REPOSITORY"; echo; echo "| Report | Results | Critical | High | Medium | Low | Info |"; echo "|---|---|---|---|---|---|---|"; } > summary.md
+          # Trivy names the severity (unknown: info). Semgrep: ERROR is high, WARNING medium, INFO (note in SARIF) low, no public rule is critical. Gitleaks and TruffleHog have none: high, LIVE is critical
+          # shellcheck disable=SC2016  # jq fills in $rules and the others
+          count='[.runs[] | INDEX(.tool.driver.rules[]?; .id) as $rules | .results[]? | $rules[.ruleId // ""] as $rule | (.message.text // "") |
+            (capture("\nSeverity: (?<is>[A-Z]+)\n").is // first($rule.properties.tags[]? | select(IN("CRITICAL", "HIGH", "MEDIUM", "LOW", "UNKNOWN"))) //
+            {error: "HIGH", warning: "MEDIUM", note: "LOW"}[$rule.defaultConfiguration.level // ""] // if test("^\\w+ secret, LIVE") then "CRITICAL" else "HIGH" end)] |
+            [length, (("CRITICAL", "HIGH", "MEDIUM", "LOW") as $is | map(select(. == $is)) | length), (map(select(IN("CRITICAL", "HIGH", "MEDIUM", "LOW") | not)) | length)] | join(" | ")'
           for file in reports/*; do   # each report is named <tool>_<type of scan>...: move it to its folder
             name=${file#reports/}; folder=reports/${PREFIX}_${name%%[.-]*}; mkdir -p "$folder"
             if [[ $name != *.sarif ]]; then mv "$file" "$folder/"; continue; fi
             # Lines of code and commit messages can hold a secret value: leave them out
             jq 'del(.. | .snippet?, .contextRegion?, .fixes?, .commitMessage?, .author?, .email?)' "$file" > "$folder/$name"; rm "$file"
-            echo "| ${folder#reports/}/$name | $(jq '[.runs[].results[]?] | length' "$folder/$name") |" >> summary.md
+            echo "| ${folder#reports/}/$name | $(jq -r "$count" "$folder/$name") |" >> summary.md
           done
           mv summary.md reports/; cat reports/summary.md >> "$GITHUB_STEP_SUMMARY"
 
