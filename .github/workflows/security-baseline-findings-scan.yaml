@@ -1,5 +1,5 @@
 # Security Baseline Findings Scan: all gates in this one file, for any repository: the number of jobs follows the number of branches. All jobs run at the same time, one zip, one summary.
-# Secrets: every commit of all branches: TruffleHog in one job, Trivy in one job per 100 branches (at most 20), each with an equal part of the commits. SAST, SCA, container, IaC: the latest code of the default branch.
+# Secrets: every commit of all branches: TruffleHog in one job, Trivy and Gitleaks in one job each per 100 branches (at most 20), each with an equal part of the commits. SAST, SCA, container, IaC: the latest code of the default branch.
 # Every rule the tools have is on: no rule of our own, a lot of noise. Reports are the full output of the tools, not filtered. Starts by hand only. Findings do not fail the run, a scan that breaks does.
 name: Security Baseline Findings Scan
 
@@ -7,8 +7,9 @@ on:
   workflow_dispatch:
     inputs: &inputs
       gates: {type: string, default: all, description: "all, or a list of: secrets, sast, sca, container, iac (example: secrets,iac)"}
-      exclude_path: {type: string, default: "", description: "Files and folders that no tool scans, a list (example: docs/old,db/migrations/*.json)"}
-      exclude_file_type: {type: string, default: "", description: "File types that no tool scans, a list (example: svg,snap,min.js)"}
+      gitleaks: {type: boolean, default: true, description: "Gitleaks in the secrets gate: off is faster, with fewer false positives"}
+      exclude_path: {type: string, default: "", description: "Optional: files and folders that no tool scans, a list (example: docs/old,db/migrations/*.json)"}
+      exclude_file_type: {type: string, default: "", description: "Optional: file types that no tool scans, a list (example: svg,snap,min.js)"}
       live_test: {type: boolean, default: false, description: "Test the secrets found online (TruffleHog): each is used at its provider"}
   workflow_call:
     inputs: *inputs
@@ -18,6 +19,7 @@ defaults: {run: {shell: bash}}
 env:
   # First part of the zip name (the date comes after it) and of each folder name in it: <organization>_<repository>, or <repository> if a user owns it
   PREFIX: ${{ github.event.repository.owner.type == 'Organization' && format('{0}_{1}', github.repository_owner, github.event.repository.name) || github.event.repository.name }}
+  GITLEAKS: ghcr.io/gitleaks/gitleaks@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f # v8.30.1
   TRUFFLEHOG: ghcr.io/trufflesecurity/trufflehog@sha256:9c7a8325d43a4af2960d3f21d61a08981d8a1bf0542e007efa2e47097e386452 # 3.100.1
   SEMGREP: semgrep/semgrep@sha256:0c8dfa7aa1ca8c50233ec9110e8cd88d139dedd603d56507493f74c6f4b3e062 # 1.187.0
   TRIVY: ghcr.io/aquasecurity/trivy@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36 # 0.77.0
@@ -32,25 +34,28 @@ jobs:
     steps:
       - name: "Check the inputs, make the list of jobs"
         id: parts
-        env: {GATES: "${{ inputs.gates }}", PATHS: "${{ inputs.exclude_path }}", TYPES: "${{ inputs.exclude_file_type }}", TOKEN: "${{ github.token }}"}
+        env: {GATES: "${{ inputs.gates }}", PATHS: "${{ inputs.exclude_path }}", TYPES: "${{ inputs.exclude_file_type }}", WITH_GITLEAKS: "${{ inputs.gitleaks }}", TOKEN: "${{ github.token }}"}
         run: |
-          GATES=${GATES// /}; PATHS=${PATHS// /}; TYPES=${TYPES// /}; gate='(secrets|sast|sca|container|iac)'; path='[*._/]*[A-Za-z0-9][A-Za-z0-9_./*?@+-]*'; type='([*]?[.])?[A-Za-z0-9][A-Za-z0-9._+-]*'
-          if ! [[ $GATES =~ ^(all|$gate(,$gate)*)$ ]]; then echo "::error::Not a list of gates: gates"; exit 1; fi
-          if ! [[ $PATHS =~ ^($path(,$path)*)?$ ]] || [[ $PATHS =~ (^|,)/|\.\. ]]; then echo "::error::Not a list of paths in the repository: exclude_path"; exit 1; fi
-          if ! [[ $TYPES =~ ^($type(,$type)*)?$ ]]; then echo "::error::Not a list of file types: exclude_file_type"; exit 1; fi
-          if [[ $GATES == all ]]; then GATES=secrets,sast,sca,container,iac; fi; if [[ $TYPES ]]; then PATHS+=${PATHS:+,}$(sed -E 's/(^|,)([*]?[.])?/\1*./g' <<< "$TYPES"); fi   # svg, .svg and *.svg are the same
+          GATES=${GATES// /}; gate='(secrets|sast|sca|container|iac)'; if ! [[ $GATES =~ ^(all|$gate(,$gate)*)$ ]]; then echo "::error::Not a list of gates: gates"; exit 1; fi
+          if [[ $GATES == all ]]; then GATES=secrets,sast,sca,container,iac; fi
+          list() {   # exclude never stops a scan: a character that is special to a tool becomes ? (any character), an entry that means everything or leaves the repository is ignored
+            tr ',' '\n' <<< "${1//$'\r'/}" | while read -r entry; do
+              entry=$(sed -E "s#$2##; s#[^A-Za-z0-9_./*?@+-]#?#g" <<< "$entry"); if [[ $entry == *[A-Za-z0-9]* && ! $entry =~ (^|/)\.\.(/|$) ]]; then echo -n ",$3$entry"; elif [[ $entry ]]; then echo "::warning::exclude ignores: $entry" >&2; fi
+            done
+          }
+          EXCLUDE=$(list "$PATHS" '^([.]?/)+' ''; list "$TYPES" '^[*]?[.]' '*.')   # svg, .svg and *.svg are the same
           # shellcheck disable=SC2016  # git fills in $TOKEN
           login='!f() { echo username=x-access-token; echo "password=$TOKEN"; }; f'; tries=0
           until git -c credential.helper= -c credential.helper="$login" ls-remote "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" 'refs/heads/*' > heads; do ((++tries < 3)); sleep 10; done
-          jobs=$((($(wc -l < heads) + 99) / 100)); jobs=$((jobs > 20 ? 20 : jobs))   # one Trivy job per 100 branches, at most 20
-          parts=$(jq -nc --argjson n "$jobs" --arg gates "$GATES" '($gates | split(",")) as $gates | if $gates - ["secrets"] != [] then ["Latest code"] else [] end +
-            if $gates | index("secrets") then ["Secrets TruffleHog"] + [range(1; $n + 1) | "Secrets Trivy \(.) of \($n)"] else [] end')
-          printf '%s\n' "parts=$parts" "gates=$GATES" "exclude=$PATHS" "date=$(date -u +%F)" >> "$GITHUB_OUTPUT"
+          jobs=$((($(wc -l < heads) + 99) / 100)); jobs=$((jobs > 20 ? 20 : jobs))   # one Trivy and one Gitleaks job per 100 branches, at most 20
+          parts=$(jq -nc --argjson n "$jobs" --arg gates "$GATES" --argjson gitleaks "$WITH_GITLEAKS" '($gates | split(",")) as $gates | if $gates - ["secrets"] != [] then ["Latest code"] else [] end +
+            if $gates | index("secrets") then ["Secrets TruffleHog"] + [("Trivy", if $gitleaks then "Gitleaks" else empty end) as $tool | range(1; $n + 1) | "Secrets \($tool) \(.) of \($n)"] else [] end')
+          printf '%s\n' "parts=$parts" "gates=$GATES" "exclude=${EXCLUDE#,}" "date=$(date -u +%F)" >> "$GITHUB_OUTPUT"
 
       - name: "SHA of every tool, and its signature if the maker signs it"
         run: |
-          # Docker refuses an image that does not match the SHA in its name. Semgrep does not sign its image: SHA only
-          for image in "$COSIGN" "$TRUFFLEHOG" "$SEMGREP" "$TRIVY"; do docker pull -q "$image"; done
+          # Docker refuses an image that does not match the SHA in its name. Gitleaks and Semgrep do not sign their images: SHA only
+          for image in "$COSIGN" "$GITLEAKS" "$TRUFFLEHOG" "$SEMGREP" "$TRIVY"; do docker pull -q "$image"; done
           signed_by() {   # signed by a release workflow of the repository $1
             docker run --rm -v "$PWD:/files:ro" -w /files "$COSIGN" "${@:2}" --certificate-oidc-issuer https://token.actions.githubusercontent.com --certificate-identity-regexp "^https://github\.com/$1/\.github/workflows/[^@]+@refs/tags/v" > /dev/null
           }
@@ -81,8 +86,11 @@ jobs:
           login='!f() { echo username=x-access-token; echo "password=$TOKEN"; }; f'; tries=0
           until git -c credential.helper= -c credential.helper="$login" clone -q --bare --no-tags "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" repo.git; do ((++tries < 3)); sleep 10; done
           echo '* -export-ignore -export-subst -filter' > repo.git/info/attributes   # -filter: no Git LFS downloads
-          IFS=, read -ra out <<< "$EXCLUDE"; for path in "${out[@]}"; do if [[ $FIRST == true && -z $(git -C repo.git rev-list --all -1 -- "$path") ]]; then echo "::warning::exclude matches no file: $path"; fi; done
-          git -C repo.git archive HEAD -- "${out[@]/#/:(exclude)}" | tar -x -C code   # an excluded file is not in code/, so no tool can read it
+          IFS=, read -ra out <<< "$EXCLUDE"; for path in "${out[@]}"; do if [[ $FIRST == true && -z $(git -C repo.git rev-list --all -1 -- "$path" "${path%/}/*") ]]; then echo "::warning::exclude matches no file: $path"; fi; done
+          # Git takes a name with * or ? for a file only: add what is in a folder of that name
+          SKIP=$(sed -E 's#([^,]*[*?]([^,]*[^,/])?)/?(,|$)#\1,\1/*\3#g' <<< "$EXCLUDE"); echo "SKIP=$SKIP" >> "$GITHUB_ENV"; IFS=, read -ra out <<< "$SKIP"
+          if git -C repo.git diff --quiet "$(git hash-object -t tree /dev/null)" HEAD -- "${out[@]/#/:(exclude)}"; then echo "::warning::exclude leaves no file of the latest code"
+          else git -C repo.git archive HEAD -- "${out[@]/#/:(exclude)}" | tar -x -C code; fi   # an excluded file is not in code/, so no tool can read it
           find code -name .semgrepignore -delete; chmod -R +x code   # Semgrep reads a script without a file extension only if it is executable
 
       - name: "Secrets: list every commit of all branches"
@@ -92,28 +100,38 @@ jobs:
           not=(); { git -C repo.git symbolic-ref HEAD; git -C repo.git for-each-ref --format='%(refname)' refs/heads; } | while IFS= read -r ref; do
             branch=${ref#refs/heads/}; git -C repo.git rev-list "$ref" "${not[@]}" -- | sed "s/$/ ${branch//[^a-zA-Z0-9._-]/_}/"; not=(^HEAD)   # after the default branch: only the commits it does not have
           done | awk '!seen[$1]++ {print $1, $2 "-" substr($1, 1, 12)}' > "$RUNNER_TEMP/commits"
+          jq -Rn 'reduce (inputs | split(" ")) as $row ({}; .[$row[0]] = $row[1])' "$RUNNER_TEMP/commits" > "$RUNNER_TEMP/places.json"
+          read -r _ _ n _ total <<< "$PART"; if [[ -z $total ]]; then exit; fi
+          # Of 12 jobs, each takes every 12th commit. Not 100 branches each: the default branch alone can have half of the commits
+          awk -v n="$n" -v total="$total" 'NR % total == n % total' "$RUNNER_TEMP/commits" > "$RUNNER_TEMP/mine"; echo "N=$n" >> "$GITHUB_ENV"
+          echo "$PART: $(wc -l < "$RUNNER_TEMP/mine") of the $(wc -l < "$RUNNER_TEMP/commits") commits on $(git -C repo.git for-each-ref refs/heads | wc -l) branches"
 
       - name: "Secrets: TruffleHog (all commits: it is fast, and cannot read a part of a branch)"
         if: matrix.part == 'Secrets TruffleHog'
         env: {VERIFY: "${{ inputs.live_test && '--no-no-verification' || '--no-verification' }}"}   # the first one turns the online test on
         run: |
-          jq -Rn 'reduce (inputs | split(" ")) as $row ({}; .[$row[0]] = $row[1])' "$RUNNER_TEMP/commits" > "$RUNNER_TEMP/places.json"
           # The output holds the secret values, so only the place of each secret goes to the report. The online check of a private key can hang
-          $RUN "$TRUFFLEHOG" git file:///scan/repo.git --bare ${EXCLUDE:+--exclude-globs="$EXCLUDE"} --exclude-detectors=PrivateKey "$VERIFY" --no-update --fail-on-scan-errors --no-ignore-tag --allow-verification-overlap --results=verified,unknown,unverified,filtered_unverified --json > "$RUNNER_TEMP/found.json"
-          $RUN "$TRUFFLEHOG" git file:///scan/repo.git --bare ${EXCLUDE:+--exclude-globs="$EXCLUDE"} --include-detectors=PrivateKey --no-verification --no-update --fail-on-scan-errors --no-ignore-tag --allow-verification-overlap --results=verified,unknown,unverified,filtered_unverified --json >> "$RUNNER_TEMP/found.json"
+          hunt() { $RUN "$TRUFFLEHOG" git file:///scan/repo.git --bare ${SKIP:+--exclude-globs="$SKIP"} "$@" --no-update --fail-on-scan-errors --no-ignore-tag --allow-verification-overlap --results=verified,unknown,unverified,filtered_unverified --json >> "$RUNNER_TEMP/found.json"; }
+          if [[ $VERIFY == --no-verification ]]; then hunt "$VERIFY"; else hunt "$VERIFY" --exclude-detectors=PrivateKey; hunt --no-verification --include-detectors=PrivateKey; fi
           jq -s --arg verify "$VERIFY" --slurpfile place "$RUNNER_TEMP/places.json" '{version: "2.1.0", runs: [{tool: {driver: {name: "TruffleHog"}}, results: [.[] | select(.DetectorName) | .SourceMetadata.Data.Git as $at | {
             ruleId: .DetectorName, level: (if .Verified then "error" else "warning" end),
             message: {text: "\(.DetectorName) secret\(if .Verified then ", LIVE" elif $verify == "--no-verification" or .DetectorName == "PrivateKey" then ", not tested online" else "" end), commit \($at.commit)"},
             locations: [{physicalLocation: {artifactLocation: {uri: "history/\($place[0][$at.commit] // $at.commit)/\($at.file)"}, region: {startLine: ([$at.line, 1] | max)}}}]}]}]}' \
             "$RUNNER_TEMP/found.json" > reports/trufflehog_secrets.sarif; rm "$RUNNER_TEMP/found.json"
 
+      - name: "Secrets: Gitleaks (an equal part of the commits)"
+        if: contains(matrix.part, 'Secrets Gitleaks')
+        env: {GITLEAKS_CONFIG_TOML: "[extend]\nuseDefault = true"}   # not a config of the repository
+        run: |
+          sed -E 's#^([^ ]+).*#create refs/part/\1 \1#' "$RUNNER_TEMP/mine" | git -C repo.git update-ref --stdin   # as refs: a list of commits can be too long for the command
+          $RUN -e GITLEAKS_CONFIG_TOML "$GITLEAKS" git repo.git --redact --ignore-gitleaks-allow --no-banner --exit-code 0 --max-archive-depth 5 --max-target-megabytes 5 \
+            --log-opts="--no-walk --glob=refs/part/* --full-history --diff-merges=first-parent${SKIP:+ -- :(exclude)${SKIP//,/ :(exclude)}}" --report-format sarif --report-path gitleaks.sarif
+          jq --slurpfile place "$RUNNER_TEMP/places.json" '.runs[].results[]? |= (.partialFingerprints.commitSha as $commit | .locations[].physicalLocation.artifactLocation.uri |= "history/\($place[0][$commit] // $commit)/\(.)")' gitleaks.sarif > "reports/gitleaks_secrets-$N.sarif"
+
       - name: "Secrets: Trivy (an equal part of the commits)"
         if: contains(matrix.part, 'Secrets Trivy')
         run: |
-          # Of 12 jobs, each takes every 12th commit. Not 100 branches each: the default branch alone can have half of the commits
-          read -r _ _ n _ total <<< "$PART"; awk -v n="$n" -v total="$total" 'NR % total == n % total' "$RUNNER_TEMP/commits" > "$RUNNER_TEMP/mine"
-          echo "$PART: $(wc -l < "$RUNNER_TEMP/mine") of the $(wc -l < "$RUNNER_TEMP/commits") commits on $(git -C repo.git for-each-ref refs/heads | wc -l) branches"
-          IFS=, read -ra out <<< "$EXCLUDE"; skip=repo.git,reports; if [[ $n != 1 ]]; then skip+=,code; fi   # the first job reads the latest code too
+          IFS=, read -ra out <<< "$SKIP"; skip=repo.git,reports; if [[ $N != 1 ]]; then skip+=,code; fi   # the first job reads the latest code too
           # Trivy reads files, not Git: give it the files that each commit changed, only for this scan
           trap 'rm -rf history' EXIT; mkdir history; while read -r commit place; do
             # shellcheck disable=SC2016  # the inner bash fills in $0 and the others
@@ -124,15 +142,17 @@ jobs:
           find history -type f -exec bash -c 'for file; do if cmp -s "$file" "code/${file#history/*/}"; then rm "$file"; fi; done' _ {} +; find history -type l -delete
           # Trivy skips tests, examples, vendor folders and Markdown unless these are off
           echo 'disable-allow-rules: [tests, examples, vendor, usr-dirs, locale-dir, markdown, node.js, golang, python, rubygems, wordpress, anaconda-log]' > "$RUNNER_TEMP/tools/secret.yaml"
-          $RUN "$TRIVY" fs --scanners secret --secret-config /tmp/secret.yaml --skip-dirs "$skip" --format sarif --output "reports/trivy_secrets-$n.sarif" .
-          sed -i -E 's#("uri": "|"text": "(Artifact: )?)code/#\1#' "reports/trivy_secrets-$n.sarif"   # the paths of the repository, as in the other reports
+          $RUN "$TRIVY" fs --scanners secret --secret-config /tmp/secret.yaml --skip-dirs "$skip" --format sarif --output "reports/trivy_secrets-$N.sarif" .
+          sed -i -E 's#("uri": "|"text": "(Artifact: )?)code/#\1#' "reports/trivy_secrets-$N.sarif"   # the paths of the repository, as in the other reports
 
       - name: "SAST: Semgrep"
         if: ${{ !cancelled() && matrix.part == 'Latest code' && contains(needs.verify.outputs.gates, 'sast') }}
         run: |
           printf 'node_modules/\n*.min.js\n/.semgrepignore\n' > code/.semgrepignore   # without this file Semgrep also skips tests
+          big=$(find code -type f -size +5000000c -printf '%P\n' | sort); if [[ $big ]]; then echo "::warning::Semgrep skips $(wc -l <<< "$big") files of more than 5 MB, the first is $(head -1 <<< "$big")"; fi   # they take all the memory of the runner
           $RUN -w /scan/code "$SEMGREP" semgrep scan --metrics=off --disable-version-check --quiet --no-git-ignore --disable-nosem --sarif --output ../reports/semgrep_sast.sarif \
-            --max-target-bytes 0 --timeout 30 --timeout-threshold 0 --config r/all .   # r/all: every public rule
+            --max-target-bytes 5000000 --timeout 30 --timeout-threshold 0 --config r/all . ||   # r/all: every public rule
+            { code=$?; if grep -qs 'engine was killed' reports/semgrep_sast.sarif; then echo "::error::Semgrep was killed, most likely because it needs more memory than the runner has: exclude large files"; fi; exit $code; }
 
       - name: "SCA: Trivy (vulnerabilities, licences, SBOM)"
         if: ${{ !cancelled() && matrix.part == 'Latest code' && contains(needs.verify.outputs.gates, 'sca') }}
@@ -195,15 +215,16 @@ jobs:
         env: {GATES: "${{ needs.verify.outputs.gates }}", EXCLUDE: "${{ needs.verify.outputs.exclude }}", SCAN: "${{ needs.scan.result }}"}
         run: |
           { echo "# Security Baseline Findings Scan: $GITHUB_REPOSITORY, gates: $GATES"; echo; echo "| Report | Results | Critical | High | Medium | Low | Info |"; echo "|---|---|---|---|---|---|---|"; } > reports/summary.md
-          # Trivy names the severity (unknown: info). Semgrep: ERROR is high, WARNING medium, INFO (note in SARIF) low, no public rule is critical. TruffleHog has none: high, LIVE is critical
+          # Trivy names the severity (unknown: info). Semgrep: ERROR is high, WARNING medium, INFO (note in SARIF) low, no public rule is critical. Gitleaks and TruffleHog have none: high, LIVE is critical
           # shellcheck disable=SC2016  # jq fills in $rules and the others
           jq -nr 'def row($name): "| \($name) | \([length, (("CRITICAL", "HIGH", "MEDIUM", "LOW") as $is | map(select(. == $is)) | length), (map(select(IN("CRITICAL", "HIGH", "MEDIUM", "LOW") | not)) | length)] | join(" | ")) |";
-            [inputs | {name: (input_filename | sub("^reports/"; "") | sub("/trivy_secrets-\\d+"; "/trivy_secrets-*")), is: [.runs[] | INDEX(.tool.driver.rules[]?; .id) as $rules | .results[]? | $rules[.ruleId // ""] as $rule | (.message.text // "") |
+            [inputs | {name: (input_filename | sub("^reports/"; "") | sub("_secrets-\\d+"; "_secrets-*")), is: [.runs[] | INDEX(.tool.driver.rules[]?; .id) as $rules | .results[]? | $rules[.ruleId // ""] as $rule | (.message.text // "") |
               (capture("\nSeverity: (?<is>[A-Z]+)\n").is // first($rule.properties.tags[]? | select(IN("CRITICAL", "HIGH", "MEDIUM", "LOW", "UNKNOWN"))) //
               {error: "HIGH", warning: "MEDIUM", note: "LOW"}[$rule.defaultConfiguration.level // ""] // if test("^\\w+ secret, LIVE") then "CRITICAL" else "HIGH" end)]}] |
-            (group_by(.name)[] | .[0].name as $name | map(.is[]) | row($name)), (map(.is[]) | row("**Total**"))' reports/*/*.sarif >> reports/summary.md   # one row for all Trivy secret jobs
+            (group_by(.name)[] | .[0].name as $name | map(.is[]) | row($name)), (map(.is[]) | row("**Total**"))' reports/*/*.sarif >> reports/summary.md   # one row for all jobs of a tool
           if [[ $SCAN != success ]]; then printf '\n**A job broke: results are missing. See the red job.**\n' >> reports/summary.md; fi
           if [[ -n $EXCLUDE ]]; then { echo; echo "Not scanned: \`$EXCLUDE\`"; } >> reports/summary.md; fi
+          if [[ $(echo reports/*) =~ semgrep|gitleaks ]]; then printf '\nSemgrep and Gitleaks skip files of more than 5 MB. Trivy and TruffleHog read them for secrets.\n' >> reports/summary.md; fi
           cat reports/summary.md >> "$GITHUB_STEP_SUMMARY"; sleep 30   # GitHub needs some seconds before a new zip can be replaced
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with: {name: "${{ env.PREFIX }}_${{ needs.verify.outputs.date }}", path: reports, overwrite: true, include-hidden-files: true}   # the same zip, now with the summary

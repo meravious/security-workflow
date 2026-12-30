@@ -14,7 +14,7 @@ There are three versions. Each stands alone: one YAML file, and one folder with 
 
 | Gate | Tools |
 |---|---|
-| `secrets` | Gitleaks, TruffleHog. `security-baseline-findings-scan.yaml` uses TruffleHog and Trivy |
+| `secrets` | Gitleaks, TruffleHog. `security-baseline-findings-scan.yaml` also uses Trivy |
 | `sast` | Semgrep |
 | `sca` | Trivy, CISA KEV list, PyPI, deps.dev and Maven Central (licences) |
 | `container` | Trivy |
@@ -82,12 +82,16 @@ on:
         description: "all, or a list of: secrets, sast, sca, container, iac (example: secrets,iac)"
         type: string
         default: all
+      gitleaks:
+        description: "Gitleaks in the secrets gate: off is faster, with fewer false positives"
+        type: boolean
+        default: true
       exclude_path:
-        description: "Files and folders that no tool scans, a list (example: docs/old,db/migrations/*.json)"
+        description: "Optional: files and folders that no tool scans, a list (example: docs/old,db/migrations/*.json)"
         type: string
         default: ""
       exclude_file_type:
-        description: "File types that no tool scans, a list (example: svg,snap,min.js)"
+        description: "Optional: file types that no tool scans, a list (example: svg,snap,min.js)"
         type: string
         default: ""
       live_test:
@@ -103,6 +107,7 @@ jobs:
     uses: meravious/security-workflow/.github/workflows/security-baseline-findings-scan.yaml@COMMIT_SHA
     with:
       gates: ${{ inputs.gates }}
+      gitleaks: ${{ inputs.gitleaks }}
       exclude_path: ${{ inputs.exclude_path }}
       exclude_file_type: ${{ inputs.exclude_file_type }}
       live_test: ${{ inputs.live_test }}
@@ -111,18 +116,20 @@ jobs:
 Or copy `security-baseline-findings-scan.yaml` itself to `.github/workflows/` of the repository: it needs no other file.
 
 - `gates`: `all` (the default), or a list, for example `secrets,iac`. Only the jobs and reports of these gates are made. The summary names the gates.
+- `gitleaks` (on by default): Gitleaks in the `secrets` gate. Off is faster and gives fewer false positives, but a secret that only Gitleaks knows is missed.
 - `exclude_path`: files and folders that no tool scans, for example `docs/old,db/migrations/*.json`.
 - `exclude_file_type`: file types that no tool scans, for example `svg,snap,min.js`. `svg`, `.svg` and `*.svg` mean the same. Upper and lower case count: `svg` does not leave out `A.SVG`.
-- The three lists are separated by commas. The summary names what was not scanned. A path or type that matches no file gives a warning, a wrong value stops the run before any tool starts.
+- The three lists are separated by commas. The summary names what was not scanned. Both exclude lists are optional and never stop a scan: a path or type that matches no file gives a warning, and an entry that means everything (`*`) or leaves the repository (`../x`) is ignored with a warning. A character such as a space or a bracket counts as any one character. A wrong gate name stops the run before any tool starts.
 - `live_test` (off by default) tests each secret TruffleHog finds at its provider, and marks a working one `LIVE`. This uses the secret from the runner. Private keys are never tested.
-- `secrets` reads every commit of all branches: TruffleHog in one job, Trivy in one job per 100 branches (at most 20), each with an equal part of the commits. No Gitleaks. The other gates scan the latest code of the default branch, no old commits.
+- `secrets` reads every commit of all branches: TruffleHog in one job, Trivy and Gitleaks in one job each per 100 branches (at most 20), each with an equal part of the commits. The other gates scan the latest code of the default branch, no old commits.
+- Semgrep and Gitleaks skip files of more than 5 MB, such as database snapshots: Semgrep needs more memory for them than a runner has. Trivy and TruffleHog read them for secrets. A warning and the summary say so.
 - The result is one zip, `<organization>_<repository>_<date of the scan>`, for example `my-org_my-repo_2026-12-28` (UTC), with a folder per tool and type of scan: `<organization>_<repository>_<tool>_<type of scan>`, for example `my-org_my-repo_trivy_secrets`. If a user owns the repository, both names start with the repository. During the run GitHub also lists a `part-…` zip per job; the last job deletes them.
-- `summary.md` in the zip, also on the run page, is one table for all jobs: the results of each report per severity, one row for all Trivy secret jobs, and the total. Trivy names the severity (unknown is info). Semgrep: `ERROR` is high, `WARNING` medium, `INFO` low; no public rule is critical. TruffleHog names none: a secret is high, a `LIVE` one critical.
+- `summary.md` in the zip, also on the run page, is one table for all jobs: the results of each report per severity, one row for all jobs of a tool, and the total. Trivy names the severity (unknown is info). Semgrep: `ERROR` is high, `WARNING` medium, `INFO` low; no public rule is critical. Gitleaks and TruffleHog name none: a secret is high, a `LIVE` one critical.
 - Findings do not fail the run. A scan that breaks does: then the zip has the reports of the other scans, and the summary says that results are missing.
-- Before any tool runs, the job `Verify the tools` checks the SHA of every tool image, and the signature (with cosign) of the two tools whose makers sign: Trivy (its image) and TruffleHog (its release: the program in the image must be the same). Semgrep does not sign its image, so there it is the SHA only. If a check fails, the scan does not start.
+- Before any tool runs, the job `Verify the tools` checks the SHA of every tool image, and the signature (with cosign) of the two tools whose makers sign: Trivy (its image) and TruffleHog (its release: the program in the image must be the same). Gitleaks and Semgrep do not sign their images, so there it is the SHA only. If a check fails, the scan does not start.
 - The `container` gate builds each Dockerfile of the latest code and scans the image. It deletes each image and the build cache before the next build, to save disk space. A Dockerfile that does not build is named in a warning.
 - Trivy's usage data and the version checks of Trivy and Semgrep are off.
-- Every public rule of the tools is on, and no rule of ours: Semgrep's whole registry (`r/all`), all TruffleHog rules, and all Trivy checks, also the deprecated ones, secrets, development dependencies and licence texts. Expect a lot of noise, such as style rules.
+- Every public rule of the tools is on, and no rule of ours: Semgrep's whole registry (`r/all`), all Gitleaks and TruffleHog rules, and all Trivy checks, also the deprecated ones, secrets, development dependencies and licence texts. Expect a lot of noise, such as style rules.
 - The output is not filtered to the controls. A path is the path in the repository. A secret from Git is at `history/<branch>-<commit>/<file>`: the commit that brought it, and a branch that has it (the default branch if it can, `/` in a branch name becomes `_`). Terraform admin policies written as JSON are in the `sast` report. For a licence in a source file, the path is in the message.
 - Only in the other two: the filter to the controls, the CISA KEV filter, licences that are not in the lockfile, the base image of a Dockerfile that does not build, findings in old commits other than secrets, and the "Not covered" list.
 
