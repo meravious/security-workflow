@@ -70,7 +70,7 @@ Type `all` (the default), or one or more gate names separated by commas, for exa
 
 ## All in one file
 
-`security-baseline-findings-scan.yaml` does the five gates in one file, for a repository of any size. It always runs all five: there is no `gates` input. Add this file as `.github/workflows/security-baseline-findings-scan.yaml` on the default branch:
+`security-baseline-findings-scan.yaml` does the five gates in one file, for a repository of any size. Add this file as `.github/workflows/security-baseline-findings-scan.yaml` on the default branch:
 
 ```yaml
 name: Security Baseline Findings Scan
@@ -78,8 +78,16 @@ name: Security Baseline Findings Scan
 on:
   workflow_dispatch:
     inputs:
-      exclude:
-        description: "Files that no tool scans: paths, folders or types (example: db/migrations/*.json,docs/old,*.svg)"
+      gates:
+        description: "all, or a list of: secrets, sast, sca, container, iac (example: secrets,iac)"
+        type: string
+        default: all
+      exclude_path:
+        description: "Files and folders that no tool scans, a list (example: docs/old,db/migrations/*.json)"
+        type: string
+        default: ""
+      exclude_file_type:
+        description: "File types that no tool scans, a list (example: svg,snap,min.js)"
         type: string
         default: ""
       live_test:
@@ -94,13 +102,18 @@ jobs:
   scan:
     uses: meravious/security-workflow/.github/workflows/security-baseline-findings-scan.yaml@COMMIT_SHA
     with:
-      exclude: ${{ inputs.exclude }}
+      gates: ${{ inputs.gates }}
+      exclude_path: ${{ inputs.exclude_path }}
+      exclude_file_type: ${{ inputs.exclude_file_type }}
       live_test: ${{ inputs.live_test }}
 ```
 
 Or copy `security-baseline-findings-scan.yaml` itself to `.github/workflows/` of the repository: it needs no other file.
 
-- `exclude`: files that no tool scans, separated by commas: paths, folders or file types, for example `db/migrations/*.json,docs/old,*.svg`. The summary names the list. A path that matches no file gives a warning.
+- `gates`: `all` (the default), or a list, for example `secrets,iac`. Only the jobs and reports of these gates are made. The summary names the gates.
+- `exclude_path`: files and folders that no tool scans, for example `docs/old,db/migrations/*.json`.
+- `exclude_file_type`: file types that no tool scans, for example `svg,snap,min.js`. `svg`, `.svg` and `*.svg` mean the same. Upper and lower case count: `svg` does not leave out `A.SVG`.
+- The three lists are separated by commas. The summary names what was not scanned. A path or type that matches no file gives a warning, a wrong value stops the run before any tool starts.
 - `live_test` (off by default) tests each secret TruffleHog finds at its provider, and marks a working one `LIVE`. This uses the secret from the runner. Private keys are never tested.
 - `secrets` reads every commit of all branches: TruffleHog in one job, Trivy in one job per 100 branches (at most 20), each with an equal part of the commits. No Gitleaks. The other gates scan the latest code of the default branch, no old commits.
 - The result is one zip, `<organization>_<repository>_<date of the scan>`, for example `my-org_my-repo_2026-12-28` (UTC), with a folder per tool and type of scan: `<organization>_<repository>_<tool>_<type of scan>`, for example `my-org_my-repo_trivy_secrets`. If a user owns the repository, both names start with the repository. During the run GitHub also lists a `part-…` zip per job; the last job deletes them.

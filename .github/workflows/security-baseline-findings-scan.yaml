@@ -6,7 +6,9 @@ name: Security Baseline Findings Scan
 on:
   workflow_dispatch:
     inputs: &inputs
-      exclude: {type: string, default: "", description: "Files that no tool scans: paths, folders or types (example: db/migrations/*.json,docs/old,*.svg)"}
+      gates: {type: string, default: all, description: "all, or a list of: secrets, sast, sca, container, iac (example: secrets,iac)"}
+      exclude_path: {type: string, default: "", description: "Files and folders that no tool scans, a list (example: docs/old,db/migrations/*.json)"}
+      exclude_file_type: {type: string, default: "", description: "File types that no tool scans, a list (example: svg,snap,min.js)"}
       live_test: {type: boolean, default: false, description: "Test the secrets found online (TruffleHog): each is used at its provider"}
   workflow_call:
     inputs: *inputs
@@ -26,18 +28,24 @@ jobs:
     name: "Verify the tools"
     runs-on: ubuntu-26.04
     timeout-minutes: 15
-    outputs: {parts: "${{ steps.parts.outputs.parts }}", date: "${{ steps.parts.outputs.date }}"}
+    outputs: {parts: "${{ steps.parts.outputs.parts }}", gates: "${{ steps.parts.outputs.gates }}", exclude: "${{ steps.parts.outputs.exclude }}", date: "${{ steps.parts.outputs.date }}"}
     steps:
-      - name: "Check the list of files to exclude, make the list of jobs"
+      - name: "Check the inputs, make the list of jobs"
         id: parts
-        env: {EXCLUDE: "${{ inputs.exclude }}", TOKEN: "${{ github.token }}"}
+        env: {GATES: "${{ inputs.gates }}", PATHS: "${{ inputs.exclude_path }}", TYPES: "${{ inputs.exclude_file_type }}", TOKEN: "${{ github.token }}"}
         run: |
-          path='[*._/]*[A-Za-z0-9][A-Za-z0-9_./*?@+-]*'; if ! [[ ${EXCLUDE// /} =~ ^($path(,$path)*)?$ ]] || [[ ${EXCLUDE// /} =~ (^|,)/|\.\. ]]; then echo "::error::Not a list of paths in the repository: exclude"; exit 1; fi
+          GATES=${GATES// /}; PATHS=${PATHS// /}; TYPES=${TYPES// /}; gate='(secrets|sast|sca|container|iac)'; path='[*._/]*[A-Za-z0-9][A-Za-z0-9_./*?@+-]*'; type='([*]?[.])?[A-Za-z0-9][A-Za-z0-9._+-]*'
+          if ! [[ $GATES =~ ^(all|$gate(,$gate)*)$ ]]; then echo "::error::Not a list of gates: gates"; exit 1; fi
+          if ! [[ $PATHS =~ ^($path(,$path)*)?$ ]] || [[ $PATHS =~ (^|,)/|\.\. ]]; then echo "::error::Not a list of paths in the repository: exclude_path"; exit 1; fi
+          if ! [[ $TYPES =~ ^($type(,$type)*)?$ ]]; then echo "::error::Not a list of file types: exclude_file_type"; exit 1; fi
+          if [[ $GATES == all ]]; then GATES=secrets,sast,sca,container,iac; fi; if [[ $TYPES ]]; then PATHS+=${PATHS:+,}$(sed -E 's/(^|,)([*]?[.])?/\1*./g' <<< "$TYPES"); fi   # svg, .svg and *.svg are the same
           # shellcheck disable=SC2016  # git fills in $TOKEN
           login='!f() { echo username=x-access-token; echo "password=$TOKEN"; }; f'; tries=0
           until git -c credential.helper= -c credential.helper="$login" ls-remote "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" 'refs/heads/*' > heads; do ((++tries < 3)); sleep 10; done
           jobs=$((($(wc -l < heads) + 99) / 100)); jobs=$((jobs > 20 ? 20 : jobs))   # one Trivy job per 100 branches, at most 20
-          echo "parts=$(jq -nc --argjson n "$jobs" '["Latest code", "Secrets TruffleHog"] + [range(1; $n + 1) | "Secrets Trivy \(.) of \($n)"]')"$'\n'"date=$(date -u +%F)" >> "$GITHUB_OUTPUT"
+          parts=$(jq -nc --argjson n "$jobs" --arg gates "$GATES" '($gates | split(",")) as $gates | if $gates - ["secrets"] != [] then ["Latest code"] else [] end +
+            if $gates | index("secrets") then ["Secrets TruffleHog"] + [range(1; $n + 1) | "Secrets Trivy \(.) of \($n)"] else [] end')
+          printf '%s\n' "parts=$parts" "gates=$GATES" "exclude=$PATHS" "date=$(date -u +%F)" >> "$GITHUB_OUTPUT"
 
       - name: "SHA of every tool, and its signature if the maker signs it"
         run: |
@@ -61,19 +69,19 @@ jobs:
     strategy: {fail-fast: false, matrix: {part: "${{ fromJSON(needs.verify.outputs.parts) }}"}}
     runs-on: ubuntu-26.04
     timeout-minutes: 350
-    env: {PART: "${{ matrix.part }}"}
+    env: {PART: "${{ matrix.part }}", EXCLUDE: "${{ needs.verify.outputs.exclude }}"}
     steps:
       - name: "Prepare: repo.git has all branches, code/ is the latest code of the default branch"
-        env: {EXCLUDE: "${{ inputs.exclude }}", TOKEN: "${{ github.token }}"}   # git does not save the token
+        env: {FIRST: "${{ strategy.job-index == 0 }}", TOKEN: "${{ github.token }}"}   # git does not save the token
         run: |
-          mkdir -p code reports "$RUNNER_TEMP/tools"; EXCLUDE=${EXCLUDE// /}; { echo "EXCLUDE=$EXCLUDE"; echo "NAME=${PART// /_}"; } >> "$GITHUB_ENV"
+          mkdir -p code reports "$RUNNER_TEMP/tools"; echo "NAME=${PART// /_}" >> "$GITHUB_ENV"
           echo "RUN=docker run --rm --user $(id -u) -e HOME=/tmp -v $RUNNER_TEMP/tools:/tmp -v $PWD:/scan -w /scan -e TRIVY_QUIET=true -e TRIVY_TIMEOUT=5h -e TRIVY_DETECTION_PRIORITY=comprehensive -e TRIVY_INCLUDE_DEPRECATED_CHECKS=true -e TRIVY_DISABLE_TELEMETRY=true -e TRIVY_SKIP_VERSION_CHECK=true" >> "$GITHUB_ENV"
           # Not actions/checkout: it fails if a folder is a Git repository without .gitmodules. Only the secret scans read the other branches
           # shellcheck disable=SC2016  # git fills in $TOKEN
           login='!f() { echo username=x-access-token; echo "password=$TOKEN"; }; f'; tries=0
           until git -c credential.helper= -c credential.helper="$login" clone -q --bare --no-tags "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" repo.git; do ((++tries < 3)); sleep 10; done
           echo '* -export-ignore -export-subst -filter' > repo.git/info/attributes   # -filter: no Git LFS downloads
-          IFS=, read -ra out <<< "$EXCLUDE"; for path in "${out[@]}"; do if [[ $PART == "Latest code" && -z $(git -C repo.git rev-list --all -1 -- "$path") ]]; then echo "::warning::exclude matches no file: $path"; fi; done
+          IFS=, read -ra out <<< "$EXCLUDE"; for path in "${out[@]}"; do if [[ $FIRST == true && -z $(git -C repo.git rev-list --all -1 -- "$path") ]]; then echo "::warning::exclude matches no file: $path"; fi; done
           git -C repo.git archive HEAD -- "${out[@]/#/:(exclude)}" | tar -x -C code   # an excluded file is not in code/, so no tool can read it
           find code -name .semgrepignore -delete; chmod -R +x code   # Semgrep reads a script without a file extension only if it is executable
 
@@ -120,21 +128,21 @@ jobs:
           sed -i -E 's#("uri": "|"text": "(Artifact: )?)code/#\1#' "reports/trivy_secrets-$n.sarif"   # the paths of the repository, as in the other reports
 
       - name: "SAST: Semgrep"
-        if: ${{ !cancelled() && matrix.part == 'Latest code' }}
+        if: ${{ !cancelled() && matrix.part == 'Latest code' && contains(needs.verify.outputs.gates, 'sast') }}
         run: |
           printf 'node_modules/\n*.min.js\n/.semgrepignore\n' > code/.semgrepignore   # without this file Semgrep also skips tests
           $RUN -w /scan/code "$SEMGREP" semgrep scan --metrics=off --disable-version-check --quiet --no-git-ignore --disable-nosem --sarif --output ../reports/semgrep_sast.sarif \
             --max-target-bytes 0 --timeout 30 --timeout-threshold 0 --config r/all .   # r/all: every public rule
 
       - name: "SCA: Trivy (vulnerabilities, licences, SBOM)"
-        if: ${{ !cancelled() && matrix.part == 'Latest code' }}
+        if: ${{ !cancelled() && matrix.part == 'Latest code' && contains(needs.verify.outputs.gates, 'sca') }}
         run: |
           pip=(--file-patterns 'pip:(^|/)requirements[^/]*\.txt$' --file-patterns 'pip:(^|/)requirements/[^/]+\.txt$')
           $RUN "$TRIVY" fs --scanners vuln,license --license-full --include-dev-deps "${pip[@]}" --format sarif --output reports/trivy_sca.sarif code
           $RUN "$TRIVY" fs "${pip[@]}" --format cyclonedx --output reports/trivy_sca-sbom.cdx.json code
 
       - name: "Container: Trivy (Dockerfiles, and their images)"
-        if: ${{ !cancelled() && matrix.part == 'Latest code' }}
+        if: ${{ !cancelled() && matrix.part == 'Latest code' && contains(needs.verify.outputs.gates, 'container') }}
         run: |
           $RUN "$TRIVY" config --misconfig-scanners dockerfile --format sarif --output reports/trivy_container-dockerfiles.sarif code
           build=$RUNNER_TEMP/build
@@ -156,7 +164,7 @@ jobs:
             done
 
       - name: "IaC: Trivy"
-        if: ${{ !cancelled() && matrix.part == 'Latest code' }}
+        if: ${{ !cancelled() && matrix.part == 'Latest code' && contains(needs.verify.outputs.gates, 'iac') }}
         run: |
           $RUN "$TRIVY" config --misconfig-scanners azure-arm,cloudformation,helm,kubernetes,terraform,terraformplan-json,terraformplan-snapshot,ansible --format sarif --output reports/trivy_iac.sarif code
 
@@ -184,9 +192,9 @@ jobs:
       - uses: actions/upload-artifact/merge@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with: {name: "${{ env.PREFIX }}_${{ needs.verify.outputs.date }}", pattern: part-*, delete-merged: true, include-hidden-files: true}   # only this action can delete the zips of the jobs
       - name: "Summary of all jobs"
-        env: {EXCLUDE: "${{ inputs.exclude }}", SCAN: "${{ needs.scan.result }}"}
+        env: {GATES: "${{ needs.verify.outputs.gates }}", EXCLUDE: "${{ needs.verify.outputs.exclude }}", SCAN: "${{ needs.scan.result }}"}
         run: |
-          { echo "# Security Baseline Findings Scan: $GITHUB_REPOSITORY"; echo; echo "| Report | Results | Critical | High | Medium | Low | Info |"; echo "|---|---|---|---|---|---|---|"; } > reports/summary.md
+          { echo "# Security Baseline Findings Scan: $GITHUB_REPOSITORY, gates: $GATES"; echo; echo "| Report | Results | Critical | High | Medium | Low | Info |"; echo "|---|---|---|---|---|---|---|"; } > reports/summary.md
           # Trivy names the severity (unknown: info). Semgrep: ERROR is high, WARNING medium, INFO (note in SARIF) low, no public rule is critical. TruffleHog has none: high, LIVE is critical
           # shellcheck disable=SC2016  # jq fills in $rules and the others
           jq -nr 'def row($name): "| \($name) | \([length, (("CRITICAL", "HIGH", "MEDIUM", "LOW") as $is | map(select(. == $is)) | length), (map(select(IN("CRITICAL", "HIGH", "MEDIUM", "LOW") | not)) | length)] | join(" | ")) |";
@@ -195,7 +203,7 @@ jobs:
               {error: "HIGH", warning: "MEDIUM", note: "LOW"}[$rule.defaultConfiguration.level // ""] // if test("^\\w+ secret, LIVE") then "CRITICAL" else "HIGH" end)]}] |
             (group_by(.name)[] | .[0].name as $name | map(.is[]) | row($name)), (map(.is[]) | row("**Total**"))' reports/*/*.sarif >> reports/summary.md   # one row for all Trivy secret jobs
           if [[ $SCAN != success ]]; then printf '\n**A job broke: results are missing. See the red job.**\n' >> reports/summary.md; fi
-          if [[ -n $EXCLUDE ]]; then { echo; echo "Not scanned (\`exclude\`): \`${EXCLUDE// /}\`"; } >> reports/summary.md; fi
+          if [[ -n $EXCLUDE ]]; then { echo; echo "Not scanned: \`$EXCLUDE\`"; } >> reports/summary.md; fi
           cat reports/summary.md >> "$GITHUB_STEP_SUMMARY"; sleep 30   # GitHub needs some seconds before a new zip can be replaced
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with: {name: "${{ env.PREFIX }}_${{ needs.verify.outputs.date }}", path: reports, overwrite: true, include-hidden-files: true}   # the same zip, now with the summary
