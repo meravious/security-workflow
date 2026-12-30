@@ -1,4 +1,4 @@
-# Security Baseline Findings Scan: all gates in this one file, for any repository: the number of jobs follows the number of branches. All jobs run at the same time, one zip.
+# Security Baseline Findings Scan: all gates in this one file, for any repository: the number of jobs follows the number of branches. All jobs run at the same time, one zip, one summary.
 # Secrets: every commit of all branches: TruffleHog in one job, Trivy in one job per 100 branches (at most 20), each with an equal part of the commits. SAST, SCA, container, IaC: the latest code of the default branch.
 # Every rule the tools have is on: no rule of our own, a lot of noise. Reports are the full output of the tools, not filtered. Starts by hand only. Findings do not fail the run, a scan that breaks does.
 name: Security Baseline Findings Scan
@@ -12,9 +12,7 @@ on:
     inputs: *inputs
 
 permissions: {contents: read}
-
 defaults: {run: {shell: bash}}
-
 env:
   # First part of the zip name (the date comes after it) and of each folder name in it: <organization>_<repository>, or <repository> if a user owns it
   PREFIX: ${{ github.event.repository.owner.type == 'Organization' && format('{0}_{1}', github.repository_owner, github.event.repository.name) || github.event.repository.name }}
@@ -106,7 +104,7 @@ jobs:
         run: |
           # Of 12 jobs, each takes every 12th commit. Not 100 branches each: the default branch alone can have half of the commits
           read -r _ _ n _ total <<< "$PART"; awk -v n="$n" -v total="$total" 'NR % total == n % total' "$RUNNER_TEMP/commits" > "$RUNNER_TEMP/mine"
-          echo "$PART: $(wc -l < "$RUNNER_TEMP/mine") of the $(wc -l < "$RUNNER_TEMP/commits") commits on $(git -C repo.git for-each-ref refs/heads | wc -l) branches" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "$PART: $(wc -l < "$RUNNER_TEMP/mine") of the $(wc -l < "$RUNNER_TEMP/commits") commits on $(git -C repo.git for-each-ref refs/heads | wc -l) branches"
           IFS=, read -ra out <<< "$EXCLUDE"; skip=repo.git,reports; if [[ $n != 1 ]]; then skip+=,code; fi   # the first job reads the latest code too
           # Trivy reads files, not Git: give it the files that each commit changed, only for this scan
           trap 'rm -rf history' EXIT; mkdir history; while read -r commit place; do
@@ -162,36 +160,42 @@ jobs:
         run: |
           $RUN "$TRIVY" config --misconfig-scanners azure-arm,cloudformation,helm,kubernetes,terraform,terraformplan-json,terraformplan-snapshot,ansible --format sarif --output reports/trivy_iac.sarif code
 
-      - name: "Summary"
+      - name: "Put each report in the folder of its tool"
         if: ${{ !cancelled() }}
         run: |
-          { echo "# Security Baseline Findings Scan: $GITHUB_REPOSITORY, $PART"; echo; echo "| Report | Results | Critical | High | Medium | Low | Info |"; echo "|---|---|---|---|---|---|---|"; } > summary.md
-          # Trivy names the severity (unknown: info). Semgrep: ERROR is high, WARNING medium, INFO (note in SARIF) low, no public rule is critical. TruffleHog has none: high, LIVE is critical
-          # shellcheck disable=SC2016  # jq fills in $rules and the others
-          count='[.runs[] | INDEX(.tool.driver.rules[]?; .id) as $rules | .results[]? | $rules[.ruleId // ""] as $rule | (.message.text // "") |
-            (capture("\nSeverity: (?<is>[A-Z]+)\n").is // first($rule.properties.tags[]? | select(IN("CRITICAL", "HIGH", "MEDIUM", "LOW", "UNKNOWN"))) //
-            {error: "HIGH", warning: "MEDIUM", note: "LOW"}[$rule.defaultConfiguration.level // ""] // if test("^\\w+ secret, LIVE") then "CRITICAL" else "HIGH" end)] |
-            [length, (("CRITICAL", "HIGH", "MEDIUM", "LOW") as $is | map(select(. == $is)) | length), (map(select(IN("CRITICAL", "HIGH", "MEDIUM", "LOW") | not)) | length)] | join(" | ")'
-          for file in reports/*; do   # each report is named <tool>_<type of scan>...: move it to its folder
+          for file in reports/*; do   # each report is named <tool>_<type of scan>... Lines of code and commit messages can hold a secret value: leave them out
             name=${file#reports/}; folder=reports/${PREFIX}_${name%%[.-]*}; mkdir -p "$folder"
-            if [[ $name != *.sarif ]]; then mv "$file" "$folder/"; continue; fi
-            # Lines of code and commit messages can hold a secret value: leave them out
-            jq 'del(.. | .snippet?, .contextRegion?, .fixes?, .commitMessage?, .author?, .email?)' "$file" > "$folder/$name"; rm "$file"
-            echo "| ${folder#reports/}/$name | $(jq -r "$count" "$folder/$name") |" >> summary.md
+            if [[ $name == *.sarif ]]; then jq 'del(.. | .snippet?, .contextRegion?, .fixes?, .commitMessage?, .author?, .email?)' "$file" > "$folder/$name"; rm "$file"; else mv "$file" "$folder/"; fi
           done
-          if [[ -n $EXCLUDE ]]; then { echo; echo "Not scanned (\`exclude\`): \`$EXCLUDE\`"; } >> summary.md; fi
-          cat summary.md >> "$GITHUB_STEP_SUMMARY"; mv summary.md "reports/summary-$NAME.md"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() }}
         with: {name: "part-${{ env.NAME }}", path: reports, include-hidden-files: true, if-no-files-found: error}   # hidden: a repository can be named .github
 
-  report:   # one zip of all jobs, also if one of them breaks
-    name: "One zip"
+  report:   # one zip and one summary of all jobs, also if one of them breaks
+    name: "One zip, one summary"
     needs: [verify, scan]
     if: ${{ !cancelled() && needs.verify.result == 'success' }}
     runs-on: ubuntu-26.04
     timeout-minutes: 15
     steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: {path: reports, pattern: part-*, merge-multiple: true}
+      - name: "Summary of all jobs"
+        env: {EXCLUDE: "${{ inputs.exclude }}", SCAN: "${{ needs.scan.result }}"}
+        run: |
+          mkdir summary; { echo "# Security Baseline Findings Scan: $GITHUB_REPOSITORY"; echo; echo "| Report | Results | Critical | High | Medium | Low | Info |"; echo "|---|---|---|---|---|---|---|"; } > summary/summary.md
+          # Trivy names the severity (unknown: info). Semgrep: ERROR is high, WARNING medium, INFO (note in SARIF) low, no public rule is critical. TruffleHog has none: high, LIVE is critical
+          # shellcheck disable=SC2016  # jq fills in $rules and the others
+          jq -nr 'def row($name): "| \($name) | \([length, (("CRITICAL", "HIGH", "MEDIUM", "LOW") as $is | map(select(. == $is)) | length), (map(select(IN("CRITICAL", "HIGH", "MEDIUM", "LOW") | not)) | length)] | join(" | ")) |";
+            [inputs | {name: (input_filename | sub("^reports/"; "") | sub("/trivy_secrets-\\d+"; "/trivy_secrets-*")), is: [.runs[] | INDEX(.tool.driver.rules[]?; .id) as $rules | .results[]? | $rules[.ruleId // ""] as $rule | (.message.text // "") |
+              (capture("\nSeverity: (?<is>[A-Z]+)\n").is // first($rule.properties.tags[]? | select(IN("CRITICAL", "HIGH", "MEDIUM", "LOW", "UNKNOWN"))) //
+              {error: "HIGH", warning: "MEDIUM", note: "LOW"}[$rule.defaultConfiguration.level // ""] // if test("^\\w+ secret, LIVE") then "CRITICAL" else "HIGH" end)]}] |
+            (group_by(.name)[] | .[0].name as $name | map(.is[]) | row($name)), (map(.is[]) | row("**Total**"))' reports/*/*.sarif >> summary/summary.md   # one row for all Trivy secret jobs
+          if [[ $SCAN != success ]]; then printf '\n**A job broke: results are missing. See the red job.**\n' >> summary/summary.md; fi
+          if [[ -n $EXCLUDE ]]; then { echo; echo "Not scanned (\`exclude\`): \`${EXCLUDE// /}\`"; } >> summary/summary.md; fi
+          cat summary/summary.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: {name: part-summary, path: summary}
       - uses: actions/upload-artifact/merge@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with: {name: "${{ env.PREFIX }}_${{ needs.verify.outputs.date }}", pattern: part-*, delete-merged: true, include-hidden-files: true}
