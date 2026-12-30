@@ -38,7 +38,7 @@ jobs:
           # shellcheck disable=SC2016  # git fills in $TOKEN
           login='!f() { echo username=x-access-token; echo "password=$TOKEN"; }; f'; tries=0
           until git -c credential.helper= -c credential.helper="$login" ls-remote "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" 'refs/heads/*' > heads; do ((++tries < 3)); sleep 10; done
-          jobs=$((($(wc -l < heads) + 99) / 100)); jobs=$((jobs > 20 ? 20 : jobs))   # one Trivy job per 100 branches, at most 20
+          jobs=$((($(wc -l < heads) + 1) / 2)); jobs=$((jobs > 20 ? 20 : jobs))   # TEST ONLY: one Trivy job per 2 branches (the real rule: 100), at most 20
           echo "parts=$(jq -nc --argjson n "$jobs" '["Latest code", "Secrets TruffleHog"] + [range(1; $n + 1) | "Secrets Trivy \(.) of \($n)"]')"$'\n'"date=$(date -u +%F)" >> "$GITHUB_OUTPUT"
 
       - name: "SHA of every tool, and its signature if the maker signs it"
