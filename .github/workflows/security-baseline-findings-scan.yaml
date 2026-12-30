@@ -181,21 +181,21 @@ jobs:
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with: {path: reports, pattern: part-*, merge-multiple: true}
+      - uses: actions/upload-artifact/merge@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: {name: "${{ env.PREFIX }}_${{ needs.verify.outputs.date }}", pattern: part-*, delete-merged: true, include-hidden-files: true}   # only this action can delete the zips of the jobs
       - name: "Summary of all jobs"
         env: {EXCLUDE: "${{ inputs.exclude }}", SCAN: "${{ needs.scan.result }}"}
         run: |
-          mkdir summary; { echo "# Security Baseline Findings Scan: $GITHUB_REPOSITORY"; echo; echo "| Report | Results | Critical | High | Medium | Low | Info |"; echo "|---|---|---|---|---|---|---|"; } > summary/summary.md
+          { echo "# Security Baseline Findings Scan: $GITHUB_REPOSITORY"; echo; echo "| Report | Results | Critical | High | Medium | Low | Info |"; echo "|---|---|---|---|---|---|---|"; } > reports/summary.md
           # Trivy names the severity (unknown: info). Semgrep: ERROR is high, WARNING medium, INFO (note in SARIF) low, no public rule is critical. TruffleHog has none: high, LIVE is critical
           # shellcheck disable=SC2016  # jq fills in $rules and the others
           jq -nr 'def row($name): "| \($name) | \([length, (("CRITICAL", "HIGH", "MEDIUM", "LOW") as $is | map(select(. == $is)) | length), (map(select(IN("CRITICAL", "HIGH", "MEDIUM", "LOW") | not)) | length)] | join(" | ")) |";
             [inputs | {name: (input_filename | sub("^reports/"; "") | sub("/trivy_secrets-\\d+"; "/trivy_secrets-*")), is: [.runs[] | INDEX(.tool.driver.rules[]?; .id) as $rules | .results[]? | $rules[.ruleId // ""] as $rule | (.message.text // "") |
               (capture("\nSeverity: (?<is>[A-Z]+)\n").is // first($rule.properties.tags[]? | select(IN("CRITICAL", "HIGH", "MEDIUM", "LOW", "UNKNOWN"))) //
               {error: "HIGH", warning: "MEDIUM", note: "LOW"}[$rule.defaultConfiguration.level // ""] // if test("^\\w+ secret, LIVE") then "CRITICAL" else "HIGH" end)]}] |
-            (group_by(.name)[] | .[0].name as $name | map(.is[]) | row($name)), (map(.is[]) | row("**Total**"))' reports/*/*.sarif >> summary/summary.md   # one row for all Trivy secret jobs
-          if [[ $SCAN != success ]]; then printf '\n**A job broke: results are missing. See the red job.**\n' >> summary/summary.md; fi
-          if [[ -n $EXCLUDE ]]; then { echo; echo "Not scanned (\`exclude\`): \`${EXCLUDE// /}\`"; } >> summary/summary.md; fi
-          cat summary/summary.md >> "$GITHUB_STEP_SUMMARY"
+            (group_by(.name)[] | .[0].name as $name | map(.is[]) | row($name)), (map(.is[]) | row("**Total**"))' reports/*/*.sarif >> reports/summary.md   # one row for all Trivy secret jobs
+          if [[ $SCAN != success ]]; then printf '\n**A job broke: results are missing. See the red job.**\n' >> reports/summary.md; fi
+          if [[ -n $EXCLUDE ]]; then { echo; echo "Not scanned (\`exclude\`): \`${EXCLUDE// /}\`"; } >> reports/summary.md; fi
+          cat reports/summary.md >> "$GITHUB_STEP_SUMMARY"; sleep 30   # GitHub needs some seconds before a new zip can be replaced
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with: {name: part-summary, path: summary}
-      - uses: actions/upload-artifact/merge@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with: {name: "${{ env.PREFIX }}_${{ needs.verify.outputs.date }}", pattern: part-*, delete-merged: true, include-hidden-files: true}
+        with: {name: "${{ env.PREFIX }}_${{ needs.verify.outputs.date }}", path: reports, overwrite: true, include-hidden-files: true}   # the same zip, now with the summary
