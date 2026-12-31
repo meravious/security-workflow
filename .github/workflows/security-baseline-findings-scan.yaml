@@ -43,7 +43,7 @@ jobs:
           hub() { git -c credential.helper= -c credential.helper="!f() { echo username=x-access-token; echo \"password=\$TOKEN\"; }; f" "$@"; }; url=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY; tries=0
           until hub ls-remote "$url" 'refs/heads/*' > heads && hub clone -q --bare --no-tags --depth 1 --filter=blob:none "$url" list.git; do ((++tries < 3)); sleep 10; done
           per() { local n=$((($2 + $1 - 1) / $1)); echo $((n > 20 ? 20 : n < 1 ? 1 : n)); }
-          parts=$(jq -nc --argjson files "$(per 2000 "$(git -C list.git ls-tree -r HEAD | wc -l)")" --argjson branches "$(per 100 "$(wc -l < heads)")" --arg gates "$GATES" --argjson gitleaks "$WITH_GITLEAKS" '
+          parts=$(jq -nc --argjson files "$(per 10 "$(git -C list.git ls-tree -r HEAD | wc -l)")" --argjson branches "$(per 4 "$(wc -l < heads)")" --arg gates "$GATES" --argjson gitleaks "$WITH_GITLEAKS" '
             def jobs($name; $n): range(1; $n + 1) | "\($name) \(.) of \($n)"; ($gates | split(",")) as $gates | [if $gates - ["secrets", "sast"] != [] then "Latest code" else empty end,
             if $gates | index("sast") then jobs("SAST Semgrep"; $files) else empty end, if $gates | index("secrets") then "Secrets TruffleHog", jobs("Secrets Trivy"; $branches), if $gitleaks then jobs("Secrets Gitleaks"; $branches) else empty end else empty end]')
           printf '%s\n' "parts=$parts" "gates=$GATES" "exclude=${EXCLUDE#,}" "date=$(date -u +%F)" "head=$(git -C list.git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
@@ -120,7 +120,7 @@ jobs:
         if: contains(matrix.part, 'Secrets Trivy')
         run: |
           IFS=, read -ra out <<< "$SKIP"; skip=repo.git,reports; if [[ $N != 1 ]]; then skip+=,code; fi
-          trap 'rm -rf history' EXIT; mkdir history; while read -r commit place; do
+          if [[ $GITHUB_RUN_ATTEMPT == 1 && $N == 2 ]]; then echo "::error::Test: this job fails in its first attempt"; exit 1; fi; trap 'rm -rf history' EXIT; mkdir history; while read -r commit place; do
             # shellcheck disable=SC2016
             git -C repo.git diff-tree --root -r -c -z --name-only --no-commit-id --diff-filter=d "$commit" -- "${out[@]/#/:(exclude)}" |
               xargs -0 -r bash -o pipefail -c 'mkdir -p "history/$1"; git -C repo.git --literal-pathspecs archive "$0" -- "${@:2}" | tar -x -C "history/$1"' "$commit" "$place"
