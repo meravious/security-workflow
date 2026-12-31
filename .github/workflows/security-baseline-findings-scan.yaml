@@ -26,7 +26,7 @@ jobs:
     name: "Verify the tools"
     runs-on: ubuntu-26.04
     timeout-minutes: 15
-    outputs: {parts: "${{ steps.parts.outputs.parts }}", gates: "${{ steps.parts.outputs.gates }}", exclude: "${{ steps.parts.outputs.exclude }}", date: "${{ steps.parts.outputs.date }}"}
+    outputs: {parts: "${{ steps.parts.outputs.parts }}", gates: "${{ steps.parts.outputs.gates }}", exclude: "${{ steps.parts.outputs.exclude }}", date: "${{ steps.parts.outputs.date }}", head: "${{ steps.parts.outputs.head }}"}
     steps:
       - name: "Check the inputs, make the list of jobs"
         id: parts
@@ -46,7 +46,7 @@ jobs:
           parts=$(jq -nc --argjson files "$(per 2000 "$(git -C list.git ls-tree -r HEAD | wc -l)")" --argjson branches "$(per 100 "$(wc -l < heads)")" --arg gates "$GATES" --argjson gitleaks "$WITH_GITLEAKS" '
             def jobs($name; $n): range(1; $n + 1) | "\($name) \(.) of \($n)"; ($gates | split(",")) as $gates | [if $gates - ["secrets", "sast"] != [] then "Latest code" else empty end,
             if $gates | index("sast") then jobs("SAST Semgrep"; $files) else empty end, if $gates | index("secrets") then "Secrets TruffleHog", jobs("Secrets Trivy"; $branches), if $gitleaks then jobs("Secrets Gitleaks"; $branches) else empty end else empty end]')
-          printf '%s\n' "parts=$parts" "gates=$GATES" "exclude=${EXCLUDE#,}" "date=$(date -u +%F)" >> "$GITHUB_OUTPUT"
+          printf '%s\n' "parts=$parts" "gates=$GATES" "exclude=${EXCLUDE#,}" "date=$(date -u +%F)" "head=$(git -C list.git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
       - name: "SHA of every tool, and its signature if the maker signs it"
         run: |
@@ -71,13 +71,13 @@ jobs:
     env: {PART: "${{ matrix.part }}", EXCLUDE: "${{ needs.verify.outputs.exclude }}"}
     steps:
       - name: "Prepare: repo.git has all branches, code/ is the latest code of the default branch"
-        env: {FIRST: "${{ strategy.job-index == 0 }}", TOKEN: "${{ github.token }}"}
+        env: {FIRST: "${{ strategy.job-index == 0 }}", HEAD: "${{ needs.verify.outputs.head }}", TOKEN: "${{ github.token }}"}
         run: |
           mkdir -p code reports "$RUNNER_TEMP/tools"; read -r _ _ n _ total <<< "$PART"; printf '%s\n' "NAME=${PART// /_}" "N=$n" "TOTAL=$total" >> "$GITHUB_ENV"
           echo "RUN=docker run --rm --user $(id -u) -e HOME=/tmp -v $RUNNER_TEMP/tools:/tmp -v $PWD:/scan -w /scan -e TRIVY_QUIET=true -e TRIVY_TIMEOUT=5h -e TRIVY_DETECTION_PRIORITY=comprehensive -e TRIVY_INCLUDE_DEPRECATED_CHECKS=true -e TRIVY_DISABLE_TELEMETRY=true -e TRIVY_SKIP_VERSION_CHECK=true" >> "$GITHUB_ENV"
           # Not actions/checkout: it fails if a folder is a Git repository without .gitmodules
           tries=0; until git -c credential.helper= -c credential.helper="!f() { echo username=x-access-token; echo \"password=\$TOKEN\"; }; f" clone -q --bare --no-tags "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" repo.git; do ((++tries < 3)); sleep 10; done
-          echo '* -export-ignore -export-subst -filter' > repo.git/info/attributes
+          git -C repo.git update-ref HEAD "$HEAD"; echo '* -export-ignore -export-subst -filter' > repo.git/info/attributes
           IFS=, read -ra out <<< "$EXCLUDE"; for path in "${out[@]}"; do if [[ $FIRST == true && -z $(git -C repo.git rev-list --all -1 -- "$path" "${path%/}/*") ]]; then echo "::warning::exclude matches no file: $path"; fi; done
           SKIP=$(sed -E 's#([^,]*[*?]([^,]*[^,/])?)/?(,|$)#\1,\1/*\3#g' <<< "$EXCLUDE"); echo "SKIP=$SKIP" >> "$GITHUB_ENV"; IFS=, read -ra out <<< "$SKIP"
           if git -C repo.git diff --quiet "$(git hash-object -t tree /dev/null)" HEAD -- "${out[@]/#/:(exclude)}"; then echo "::warning::exclude leaves no file of the latest code"
@@ -92,7 +92,7 @@ jobs:
           done | awk '!seen[$1]++ {print $1, $2 "-" substr($1, 1, 12)}' > "$RUNNER_TEMP/commits"
           jq -Rn 'reduce (inputs | split(" ")) as $row ({}; .[$row[0]] = $row[1])' "$RUNNER_TEMP/commits" > "$RUNNER_TEMP/places.json"
           if [[ -z $TOTAL ]]; then exit; fi
-          awk -v n="$N" -v total="$TOTAL" 'NR % total == n % total' "$RUNNER_TEMP/commits" > "$RUNNER_TEMP/mine"
+          while read -r commit place; do if ((16#${commit:0:7} % TOTAL == N % TOTAL)); then echo "$commit $place"; fi; done < "$RUNNER_TEMP/commits" > "$RUNNER_TEMP/mine"
           echo "$PART: $(wc -l < "$RUNNER_TEMP/mine") of the $(wc -l < "$RUNNER_TEMP/commits") commits on $(git -C repo.git for-each-ref refs/heads | wc -l) branches"
 
       - name: "Secrets: TruffleHog (all commits: it is fast, and cannot read a part of a branch)"
@@ -140,7 +140,6 @@ jobs:
           $RUN -w /scan/code "$SEMGREP" semgrep scan --metrics=off --disable-version-check --quiet --no-git-ignore --disable-nosem --sarif --output "../$report" \
             --max-target-bytes 5000000 --max-memory 3000 --timeout 30 --timeout-threshold 0 --config r/all . ||
             { code=$?; if grep -qs 'engine was killed' "$report"; then echo "::error::Semgrep was killed, most likely because it needs more memory than the runner has: exclude large files"; fi; exit $code; }
-          jq -r '.runs[].invocations[]?.toolExecutionNotifications[]? | select(.descriptor.id == "Out of memory") | "::warning::Semgrep gave up on a file: \(.message.text | split("\n")[0])"' "$report"
 
       - name: "SCA: Trivy (vulnerabilities, licences, SBOM)"
         if: ${{ !cancelled() && matrix.part == 'Latest code' && contains(needs.verify.outputs.gates, 'sca') }}
@@ -148,6 +147,11 @@ jobs:
           pip=(--file-patterns 'pip:(^|/)requirements[^/]*\.txt$' --file-patterns 'pip:(^|/)requirements/[^/]+\.txt$')
           $RUN "$TRIVY" fs --scanners vuln,license --license-full --include-dev-deps "${pip[@]}" --format sarif --output reports/trivy_sca.sarif code
           $RUN "$TRIVY" fs "${pip[@]}" --format cyclonedx --output reports/trivy_sca-sbom.cdx.json code
+
+      - name: "IaC: Trivy"
+        if: ${{ !cancelled() && matrix.part == 'Latest code' && contains(needs.verify.outputs.gates, 'iac') }}
+        run: |
+          $RUN "$TRIVY" config --misconfig-scanners azure-arm,cloudformation,helm,kubernetes,terraform,terraformplan-json,terraformplan-snapshot,ansible --format sarif --output reports/trivy_iac.sarif code
 
       - name: "Container: Trivy (Dockerfiles, and their images)"
         if: ${{ !cancelled() && matrix.part == 'Latest code' && contains(needs.verify.outputs.gates, 'container') }}
@@ -158,7 +162,7 @@ jobs:
             while IFS= read -r -d '' file; do
               path=${file#code/}; built=; mkdir "$build"; git -C repo.git archive HEAD | tar -x -C "$build"
               for context in "$build" "$(dirname "$build/$path")" "$build" "$(dirname "$build/$path")"; do
-                if timeout 1h docker build -t baseline-findings-scan -f "$build/$path" "$context" &> "$build.log"; then built=yes; break; fi   # The build output can hold a secret value: never print it
+                if timeout $((SECONDS < 7200 ? 3600 : 1)) docker build -t baseline-findings-scan -f "$build/$path" "$context" &> "$build.log"; then built=yes; break; fi   # The build output can hold a secret value: never print it
                 sleep 5
               done
               if [[ $built ]]; then docker save baseline-findings-scan -o "$RUNNER_TEMP/tools/image.tar"; docker rmi -f baseline-findings-scan > /dev/null; fi
@@ -166,14 +170,9 @@ jobs:
               if [[ $built ]]; then
                 $RUN "$TRIVY" image --scanners vuln,secret,misconfig,license --image-config-scanners misconfig,secret --removed-pkgs --input /tmp/image.tar --format sarif --output "reports/trivy_container-image-${path//\//_}.sarif"; rm "$RUNNER_TEMP/tools/image.tar"
               else
-                echo "::warning::Did not build, so its image is not scanned: $path ($(grep -oE 'status [0-9]+|exit code: [0-9]+|no such host|not found|toomanyrequests|denied|timeout' "$build.log" | tail -1 || echo unknown))"
+                echo "- Did not build, so its image is not scanned: $path ($(grep -oE 'status [0-9]+|exit code: [0-9]+|no such host|not found|toomanyrequests|denied|timeout' "$build.log" | tail -1 || echo 'too slow, or unknown'))" | tee -a reports/trivy_container-gaps.txt
               fi
             done
-
-      - name: "IaC: Trivy"
-        if: ${{ !cancelled() && matrix.part == 'Latest code' && contains(needs.verify.outputs.gates, 'iac') }}
-        run: |
-          $RUN "$TRIVY" config --misconfig-scanners azure-arm,cloudformation,helm,kubernetes,terraform,terraformplan-json,terraformplan-snapshot,ansible --format sarif --output reports/trivy_iac.sarif code
 
       - name: "Put each report in the folder of its tool"
         if: ${{ !cancelled() }}
@@ -195,20 +194,23 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with: {path: reports, pattern: part-*, merge-multiple: true}
+        with: {path: parts, pattern: part-*}
       - uses: actions/upload-artifact/merge@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with: {name: "${{ env.PREFIX }}_${{ needs.verify.outputs.date }}", pattern: part-*, delete-merged: true, include-hidden-files: true}
+        with: {name: "${{ env.PREFIX }}_${{ needs.verify.outputs.date }}", pattern: part-*, delete-merged: "${{ needs.scan.result == 'success' }}", include-hidden-files: true}
       - name: "Summary of all jobs"
-        env: {GATES: "${{ needs.verify.outputs.gates }}", EXCLUDE: "${{ needs.verify.outputs.exclude }}", SCAN: "${{ needs.scan.result }}"}
+        env: {GATES: "${{ needs.verify.outputs.gates }}", EXCLUDE: "${{ needs.verify.outputs.exclude }}", SCAN: "${{ needs.scan.result }}", PARTS: "${{ needs.verify.outputs.parts }}"}
         run: |
-          { echo "# Security Baseline Findings Scan: $GITHUB_REPOSITORY, gates: $GATES"; echo; echo "| Report | Results | Critical | High | Medium | Low | Info |"; echo "|---|---|---|---|---|---|---|"; } > reports/summary.md
+          mkdir reports; cp -r parts/*/. reports; got=(parts/*); { echo "# Security Baseline Findings Scan: $GITHUB_REPOSITORY, gates: $GATES"; echo; echo "| Report | Results | Critical | High | Medium | Low | Info |"; echo "|---|---|---|---|---|---|---|"; } > reports/summary.md
           # shellcheck disable=SC2016
           jq -nr 'def row($name): "| \($name) | \([length, (("CRITICAL", "HIGH", "MEDIUM", "LOW") as $is | map(select(. == $is)) | length), (map(select(IN("CRITICAL", "HIGH", "MEDIUM", "LOW") | not)) | length)] | join(" | ")) |";
             [inputs | {name: (input_filename | sub("^reports/"; "") | sub("_(?<gate>secrets|sast)-\\d+\\.sarif$"; "_\(.gate)-*.sarif")), is: [.runs[] | INDEX(.tool.driver.rules[]?; .id) as $rules | .results[]? | $rules[.ruleId // ""] as $rule | (.message.text // "") |
               (capture("\nSeverity: (?<is>[A-Z]+)\n").is // first($rule.properties.tags[]? | select(IN("CRITICAL", "HIGH", "MEDIUM", "LOW", "UNKNOWN"))) //
               {error: "HIGH", warning: "MEDIUM", note: "LOW"}[$rule.defaultConfiguration.level // ""] // if test("^\\w+ secret, LIVE") then "CRITICAL" else "HIGH" end)]}] |
             (group_by(.name)[] | .[0].name as $name | map(.is[]) | row($name)), (map(.is[]) | row("**Total**"))' reports/*/*.sarif >> reports/summary.md
-          if [[ $SCAN != success ]]; then printf '\n**A job broke: results are missing. See the red job.**\n' >> reports/summary.md; fi
+          if [[ $SCAN != success || ${#got[@]} -lt $(jq length <<< "$PARTS") ]]; then printf '\n**Results are missing: re-run the failed jobs, or all jobs if none is red.**\n' >> reports/summary.md; fi
+          gaps=$(find reports -name '*-gaps.txt' -exec cat {} \; -delete; find reports -name 'semgrep*.sarif' -exec jq -nr '[inputs.runs[].invocations[]?.toolExecutionNotifications[]? | {id: .descriptor.id, file: (.message.text | split("\n")[0] | sub("^.*? (at line|on) "; "") | sub("(:\\d+)?:?$"; ""))}] |
+            group_by(.id)[] | select(.[0].id != "Missing plugin") | "- Semgrep, \(.[0].id): \(length), in \(map(.file) | unique | join(", "))"' {} +)
+          if [[ $gaps ]]; then printf '\n**Not fully scanned:**\n\n%s\n' "$gaps" >> reports/summary.md; fi
           if [[ -n $EXCLUDE ]]; then { echo; echo "Not scanned: \`$EXCLUDE\`"; } >> reports/summary.md; fi
           if [[ $(echo reports/*) =~ semgrep|gitleaks ]]; then printf '\nSemgrep and Gitleaks skip files of more than 5 MB. Trivy and TruffleHog read them for secrets.\n' >> reports/summary.md; fi
           cat reports/summary.md >> "$GITHUB_STEP_SUMMARY"; sleep 30   # GitHub cannot replace a new zip at once
